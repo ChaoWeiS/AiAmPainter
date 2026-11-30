@@ -6,12 +6,12 @@ plugins {
 
 android {
     namespace = "com.chao.scenbox"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.chao.scenbox"
         minSdk = 28          // SceneView needs 24+; 28 keeps modern Compose + Vulkan sane
-        targetSdk = 34
+        targetSdk = 35
         versionCode = 1
         versionName = "0.1.0-scaffold"
         // Filament / SceneView need a decent heap for 512x512 latents + 3D.
@@ -60,8 +60,8 @@ dependencies {
     // (50 MB+ runtime, no Compose), and Sceneform (deprecated 2021).
     // SceneView gives CubeNode primitives, a scene graph, and PBR lighting
     // in a few lines, and the app's boxes ARE cubes — no glTF assets needed.
-    // Pinned to 4.18.0: the newest release that builds on AGP 8 /
-    // compileSdk 34 / Kotlin 2.0. Newer 4.7x needs AGP 9.4+, SDK 37, Kotlin 2.3.
+    // Pinned to 4.18.0: the newest release that builds on AGP 8.6 /
+    // compileSdk 35 / Kotlin 2.0. Newer 4.7x needs AGP 9.4+, SDK 37, Kotlin 2.3.
     implementation("io.github.sceneview:sceneview:4.18.0")
 
     // --- AI: ONNX Runtime Android with QNN execution provider ---
