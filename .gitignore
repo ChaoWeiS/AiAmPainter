@@ -1,0 +1,17 @@
+*.iml
+.gradle
+/local.properties
+/.idea
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+app/build/
+# Model files are huge and device-specific — never commit them.
+app/src/main/assets/models/*.bin
+app/src/main/assets/models/*.onnx
+app/src/main/assets/models/*.zip
+*.apk
+*.aab

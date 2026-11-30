@@ -1,0 +1,63 @@
+package com.chao.scenbox.ai
+
+import android.graphics.Bitmap
+import com.chao.scenbox.scene.Scene
+
+/**
+ * The AI generation contract. Everything the UI needs is here; the
+ * NPU implementation is QnnDiffusionEngine.kt (stubbed — see that file).
+ *
+ * Pipeline (Chao's rule — rough first, detail only when settled):
+ *   1. ROUGH: 512x512, 1-4 steps, ~1-2 s. Composition only. Shown immediately.
+ *   2. REFINING: progressively more steps / detail while the layout is
+ *      still. Labelled stages: Composition -> Stone -> Roofs ->
+ *      Waterfalls -> Lanterns -> Mist.
+ *   3. DETAILED: full pass, only on demand (button) or after the layout
+ *      has been still for a few seconds.
+ *   Any box move / rotate / lift CANCELS refining and restarts at ROUGH.
+ *   Camera orbit / pan / zoom does NOT cancel it (the scene is unchanged).
+ *
+ * This is exactly how diffusion works internally: it starts as a rough,
+ * noisy sketch and sharpens step by step — so showing the intermediate
+ * steps is free, not a separate feature.
+ */
+enum class GenerationStage { IDLE, ROUGH, REFINING, DETAILED, STOPPED, ERROR }
+
+data class GenerationRequest(
+    val scene: Scene,
+    /** Canny edge map rendered from the 3D boxes, 512x512. See ControlNetConditioning. */
+    val cannyHint: Bitmap,
+    val prompt: String,
+    val negativePrompt: String = "text, subtitles, modern clothes, cars, fast cuts, dialogue, harsh daylight, saturated colours, cartoon",
+    val seed: Long = 0L,
+)
+
+data class GenerationProgress(
+    val stage: GenerationStage,
+    val step: Int,
+    val totalSteps: Int,
+    val stageLabel: String, // e.g. "Stone texture"
+    val preview: Bitmap?,   // intermediate image, null until first step decodes
+)
+
+interface DiffusionEngine {
+    val isReady: Boolean
+    val statusMessage: String // e.g. "Models missing: stable_diffusion_v1_5" — shown in UI
+
+    /** Load sessions (text encoder, UNet, ControlNet, VAE). Suspends; may take seconds. */
+    suspend fun load()
+
+    /**
+     * Run one generation. Emits progress; the caller displays each preview.
+     * Must be cancellable (a box move cancels it) and must run off the UI thread.
+     * Throws if models are missing — callers must check [isReady] first.
+     */
+    suspend fun generate(
+        request: GenerationRequest,
+        roughSteps: Int = 4,
+        fullSteps: Int = 20,
+        onProgress: (GenerationProgress) -> Unit,
+    ): Bitmap
+
+    fun release()
+}
