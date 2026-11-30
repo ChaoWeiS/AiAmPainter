@@ -22,8 +22,10 @@ jobs:
           java-version: "17"
           distribution: temurin
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # No separate setup-android step: ubuntu-latest already ships the
+      # Android SDK (ANDROID_HOME / ANDROID_SDK_ROOT are pre-set).
+      # android-actions/setup-android@v3 was failing here with
+      # "Failed to find package 'tools'" from sdkmanager, exit 1.
 
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v3
