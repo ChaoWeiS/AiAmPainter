@@ -147,14 +147,14 @@ fun EditorScreen(
 
     /** Apply a scene transform, always from the freshest scene. */
     fun updateScene(transform: (Scene) -> Scene) {
-        scene = transform(sceneRef.current)
+        scene = transform(sceneRef.value)
     }
 
     /** Raw MotionEvent -> GestureHandler policy -> scene/camera edits.
      *  Returns true (consumed) for every event so SceneView's built-in
      *  detectors never also orbit/pan the camera. */
     fun handleTouch(event: MotionEvent, hitResult: io.github.sceneview.collision.HitResult?): Boolean {
-        val cam = sceneRef.current.camera
+        val cam = sceneRef.value.camera
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val hitId = hitResult?.nodeOrNull?.name
@@ -162,7 +162,7 @@ fun EditorScreen(
                 touch.activeBoxId = hitId
                 touch.lastX = event.getX(0)
                 touch.lastY = event.getY(0)
-                touch.dragSnapshot = sceneRef.current
+                touch.dragSnapshot = sceneRef.value
                 touch.twoFinger = false
                 if (hitId != null) selectedId = hitId
             }
@@ -333,7 +333,7 @@ fun EditorScreen(
                         // Drive the shared camera every frame: position +
                         // lookAt + 44° FOV. onFrame runs after the view is
                         // attached, so setProjection actually applies.
-                        val cam = sceneRef.current.camera
+                        val cam = sceneRef.value.camera
                         val eye = SceneCamera.eyePosition(cam)
                         cameraNode.position = Position(eye.x, eye.y, eye.z)
                         cameraNode.lookAt(
