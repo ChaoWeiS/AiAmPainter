@@ -61,7 +61,7 @@ dependencies {
     // SceneView gives CubeNode primitives, a scene graph, and PBR lighting
     // in a few lines, and the app's boxes ARE cubes — no glTF assets needed.
     // Pinned to 4.18.0: the newest release that builds on AGP 8.6 /
-    // compileSdk 35 / Kotlin 2.0. Newer 4.7x needs AGP 9.4+, SDK 37, Kotlin 2.3.
+    // compileSdk 35 / Kotlin 2.2. Newer 4.7x needs AGP 9.4+, SDK 37, Kotlin 2.3.
     implementation("io.github.sceneview:sceneview:4.18.0")
 
     // --- AI: ONNX Runtime Android with QNN execution provider ---
