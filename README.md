@@ -1,7 +1,9 @@
 # Scene Box — native Android (NPU) app
 
-**Status: scaffold only — research + project skeleton. No APK, no NPU
-generation yet, no model files downloaded. Do not claim otherwise.**
+**Status: first debug APK built 2026-12-01 (GitHub Actions run #4,
+commit 6cf2c76) and installed on the Pad — it launches and shows the
+editor. 3D box editor wired (see below). No NPU generation yet, no
+model files downloaded. Do not claim otherwise.**
 
 Native Android port of the **Scene Box Editor** web prototype
 (artifact slug `scene-box-editor`, Three.js) for Chao's **Xiaomi Pad 8
@@ -50,11 +52,17 @@ app/
   scene graph, lighting, ~5 MB footprint.
 - Rejected: raw Filament (~1000 lines to render a cube), Unity
   (50 MB+ runtime, no Compose), Sceneform (deprecated 2021).
-- Pinned to 4.18.0 deliberately: newest release building on AGP 8 /
-  compileSdk 34 / Kotlin 2.0. Newer 4.7x needs AGP 9.4+, SDK 37,
+- Pinned to 4.18.0 deliberately: newest release building on AGP 8.6 /
+  compileSdk 35 / Kotlin 2.2. Newer 4.7x needs AGP 9.4+, SDK 37,
   Kotlin 2.3 — upgrade only on a machine with that toolchain.
-- The CubeNode API moved between SceneView 4.x minors — verify it
-  against the installed artifact before wiring EditorScreen (TODO in file).
+- CubeNode API verified against the 4.18.0 sources jar (not guessed):
+  declarative `SceneScope.CubeNode(size, position, rotation,
+  materialInstance, apply)`; `Node.name` carries the object id for
+  hit-testing; `SceneView(cameraNode, cameraManipulator = null,
+  autoCenterContent = false, onTouchEvent, onFrame)` — the built-in
+  manipulator would overwrite the shared camera every frame, and
+  auto-centering would break scene placements, so both are off and
+  the camera is driven from CameraState in `onFrame`.
 
 ### Camera & gestures (settled with Chao in the web app)
 
@@ -120,32 +128,31 @@ scene data could not be read programmatically — `DreamTempleScene.kt`
 is a faithful rebuild from the handoff description and Chao's annotated
 image, not a copy. Verify placements against the preview on first run.
 
-## What is still missing before a first APK
+## What is still missing
 
-1. **Toolchain check** — this VM has no JDK/Gradle; nothing here has
-   been compiled. First build must happen on the MacBook (Android
-   Studio) or via Chao's cloud git build, or CodeAssist on the Pad.
-   See `docs/BUILD_ON_PAD.md`.
-2. **SceneView wiring** — `EditorScreen.kt` TODOs 1–6 (CubeNode API
-   verification, pointer-input gestures, inspector, zoom, stage badge,
-   preview bitmap).
-3. **Model download + patch** — ~3 GB, sideload via adb
+1. **3D editor device test** — EditorScreen TODOs 1–4 are wired
+   (CubeNodes, gestures, inspector, zoom) but NOT yet tested live on
+   the Pad: tap-to-select via hit-test, box drag direction/speed,
+   two-finger pan/twist direction, pinch, pitch/roll grouping, and
+   whether `Rotation(x=pitch, y=yaw, z=roll)` matches Grouping's
+   yaw(Y)·pitch(X)·roll(Z) order. Verify all of these on-device.
+2. **Model download + patch** — ~3 GB, sideload via adb
    (`docs/MODELS.md`). Deliberately NOT done in this step.
-4. **QNN engine implementation** — `QnnDiffusionEngine.load()/generate()`
+3. **QNN engine implementation** — `QnnDiffusionEngine.load()/generate()`
    per the plan in that file (sessions, CLIP BPE tokenizer, w8a16
    quantize/dequantize, scheduler, sequential session lifecycle).
-5. **Hint rendering** — offscreen Filament render → Canny
+4. **Hint rendering** — offscreen Filament render → Canny
    (`ControlNetConditioning.renderHint()`).
+5. **Generation UI** — EditorScreen TODOs 5–6 (stage badge, Stop /
+   Full detail buttons, AI preview bitmap in the left pane).
 6. **On-device timing run** — the first real measurement; decides the
    rough-pass checkpoint question and whether 512×512 is fast enough.
 
 ## Exact next steps
 
-1. Chao (or Claude, via the usual git flow): confirm the scaffold looks
-   right, and say whether to build via cloud git or CodeAssist on the Pad.
-2. Build debug APK (no models) → test editor gestures + grouping on the Pad.
-3. Download + patch + sideload models (docs/MODELS.md).
-4. Implement `QnnDiffusionEngine` → smoke test (text-to-image, no
+1. Build debug APK (no models) → test editor gestures + grouping on the Pad.
+2. Download + patch + sideload models (docs/MODELS.md).
+3. Implement `QnnDiffusionEngine` → smoke test (text-to-image, no
    ControlNet) → time it → then ControlNet → then rough→detail.
 
 ## What Chao needs to provide (if anything)
