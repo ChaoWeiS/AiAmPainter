@@ -40,6 +40,14 @@ data class SketchLabel(
 
 /** Painting style chips. `prompt` is what the AI reads. */
 enum class SketchStyle(val title: String, val prompt: String) {
+    // Chao's reference video (2026-12-02): cinematic xianxia — sea of
+    // clouds, waterfalls off cliffs, tiered pagodas, white hanfu, cool
+    // silver-blue light with warm amber lanterns, mist, snow, cranes.
+    CELESTIAL(
+        "Celestial",
+        "cinematic xianxia celestial realm, sea of clouds, waterfalls, ancient chinese pagodas, " +
+            "flowing white hanfu, amber lanterns, cool blue mist, volumetric light, photorealistic",
+    ),
     PAINTING("Painting", "detailed digital painting, soft natural light"),
     INK_MIST("Ink & mist", "soft ink and mist, muted colours, dreamlike"),
     GOLDEN_HOUR("Golden hour", "golden hour, warm low sun, long soft shadows"),
@@ -50,7 +58,7 @@ enum class SketchStyle(val title: String, val prompt: String) {
 data class Sketch(
     val strokes: List<Stroke> = emptyList(),
     val labels: List<SketchLabel> = emptyList(),
-    val style: SketchStyle = SketchStyle.PAINTING,
+    val style: SketchStyle = SketchStyle.CELESTIAL,
     private val nextId: Long = 1L,
 ) {
     val isEmpty: Boolean get() = strokes.isEmpty()
