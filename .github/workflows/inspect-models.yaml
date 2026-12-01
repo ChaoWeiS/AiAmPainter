@@ -78,3 +78,12 @@ jobs:
             strings -n 5 "$f" | grep -E "^(tokens|input_ids|text_emb|latent|timestep|image_cond|down_block_0|mid_block|output|graph|QNNContext)" | sort | uniq -c | head -30
             strings -n 5 "$f" | grep -iE "_q$|QNNContext|^text_encoder|^controlnet" | sort | uniq -c | head -20
           done
+      - name: Emit patched wrappers (base64)
+        run: |
+          # The patch step above already rewrote every *_onnx dir in place.
+          for f in sd/*/text_encoder_onnx/text_encoder.onnx sd/*/vae_onnx/vae.onnx \
+                   cn/*/controlnet_onnx/controlnet.onnx cn/*/unet_onnx/unet.onnx; do
+            echo "BEGIN_WRAPPER $f $(sha256sum "$f" | cut -c1-16)"
+            base64 -w0 "$f"; echo
+            echo "END_WRAPPER"
+          done
