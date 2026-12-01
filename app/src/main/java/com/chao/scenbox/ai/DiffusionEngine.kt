@@ -25,8 +25,10 @@ import com.chao.scenbox.scene.Scene
 enum class GenerationStage { IDLE, ROUGH, REFINING, DETAILED, STOPPED, ERROR }
 
 data class GenerationRequest(
-    val scene: Scene,
-    /** Canny edge map rendered from the 3D boxes, 512x512. See ControlNetConditioning. */
+    /** The 3D scene, when the request came from the box editor; null for the sketch pad. */
+    val scene: Scene? = null,
+    /** ControlNet hint, 512x512, white edges on black: the sketch strokes,
+     *  or the Canny map of the 3D boxes (ControlNetConditioning). */
     val cannyHint: Bitmap,
     val prompt: String,
     val negativePrompt: String = "text, subtitles, modern clothes, cars, fast cuts, dialogue, harsh daylight, saturated colours, cartoon",

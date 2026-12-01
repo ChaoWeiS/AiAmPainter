@@ -88,30 +88,56 @@ class GenerationPipeline(
 
     /** Explicit Generate button. Starts a refining run (12 steps). */
     fun generate(scene: Scene) {
-        job?.cancel()
-        start(scene, fullDetail = false)
+        start(fullDetail = false, makeRequest = sceneRequest(scene))
+    }
+
+    // --- Source-agnostic entry points (used by the sketch pad) ---------
+    // makeRequest runs off the main thread, so it must only read an
+    // immutable snapshot (the sketch pad passes its current Sketch).
+
+    /** Generate button: a 12-step refining run. */
+    fun generate(makeRequest: () -> GenerationRequest) {
+        start(fullDetail = false, makeRequest = makeRequest)
+    }
+
+    /** Any edit (stroke / label / style): restart at rough. */
+    fun restartRough(label: String, makeRequest: () -> GenerationRequest) {
+        if (!engine.isReady) return
+        _state.update { it.copy(stage = GenerationStage.ROUGH, stageLabel = label, error = null) }
+        start(fullDetail = false, makeRequest = makeRequest)
+    }
+
+    /** Full detail button: a 20-step run. */
+    fun requestFullDetail(makeRequest: () -> GenerationRequest) {
+        if (!engine.isReady) return
+        start(fullDetail = true, makeRequest = makeRequest)
+    }
+
+    private fun sceneRequest(scene: Scene): () -> GenerationRequest = {
+        GenerationRequest(
+            scene = scene,
+            cannyHint = ControlNetConditioning.renderHint(scene),
+            prompt = ControlNetConditioning.buildPrompt(scene, scene.style),
+        )
     }
 
     /** Called on every scene edit. Cancels refining, restarts at rough. */
     fun onSceneChanged(scene: Scene) {
         if (!engine.isReady) return
-        job?.cancel()
         _state.update { it.copy(stage = GenerationStage.ROUGH, stageLabel = "Rough sketch", error = null) }
-        start(scene, fullDetail = false)
+        start(fullDetail = false, makeRequest = sceneRequest(scene))
     }
 
     /** Called on camera-only change. Restarts rough (new viewpoint). */
     fun onCameraChanged(scene: Scene) {
         if (!engine.isReady) return
-        job?.cancel()
         _state.update { it.copy(stage = GenerationStage.ROUGH, stageLabel = "View changed — rough sketch", error = null) }
-        start(scene, fullDetail = false)
+        start(fullDetail = false, makeRequest = sceneRequest(scene))
     }
 
     fun requestFullDetail(scene: Scene) {
         if (!engine.isReady) return
-        job?.cancel()
-        start(scene, fullDetail = true)
+        start(fullDetail = true, makeRequest = sceneRequest(scene))
     }
 
     fun stopRefining() {
@@ -120,7 +146,7 @@ class GenerationPipeline(
         _state.update { it.copy(stage = GenerationStage.STOPPED, stageLabel = "Stopped") }
     }
 
-    private fun start(scene: Scene, fullDetail: Boolean) {
+    private fun start(fullDetail: Boolean, makeRequest: () -> GenerationRequest) {
         val token = generation.incrementAndGet()
         if (!engine.isReady) {
             _state.update {
@@ -131,17 +157,11 @@ class GenerationPipeline(
         job?.cancel()
         job = scope.launch {
             try {
-                // Hint render is CPU work (software projection + Canny):
-                // keep it off the main thread. Done before taking the
-                // lock so it overlaps the previous run's last step.
-                val hint = withContext(Dispatchers.Default) {
-                    ControlNetConditioning.renderHint(scene)
-                }
-                val request = GenerationRequest(
-                    scene = scene,
-                    cannyHint = hint,
-                    prompt = ControlNetConditioning.buildPrompt(scene, scene.style),
-                )
+                // Hint render is CPU work (projection / Canny / stroke
+                // raster): keep it off the main thread. Done before
+                // taking the lock so it overlaps the previous run's
+                // last step.
+                val request = withContext(Dispatchers.Default) { makeRequest() }
                 // Waits (cancellably) for any previous run to fully stop.
                 engineLock.withLock {
                     if (generation.get() != token) return@withLock

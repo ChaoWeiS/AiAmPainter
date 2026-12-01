@@ -8,15 +8,14 @@ import com.chao.scenbox.ai.DiffusionEngine
 import com.chao.scenbox.ai.ModelManager
 import com.chao.scenbox.ai.QnnDiffusionEngine
 import com.chao.scenbox.ai.StubDiffusionEngine
-import com.chao.scenbox.scene.DreamTempleScene
-import com.chao.scenbox.ui.EditorScreen
+import com.chao.scenbox.ui.SketchScreen
 
 /**
  * Entry point. Landscape-first: the Pad 8 Pro is used as a drawing /
  * editing surface, and the web prototype was a left/right split.
  *
- * First-run behaviour: shows the editor with the Dream Temple scene
- * and a banner stating the AI engine status. Generation buttons are
+ * First-run behaviour: shows the sketch pad (draw + name things by
+ * voice) and a banner stating the AI engine status. Generation buttons are
  * disabled until ModelManager.allPresent() is true AND the QNN engine
  * loads — see ai/QnnDiffusionEngine.kt. The engine is loaded from
  * EditorScreen (LaunchedEffect) so a slow model load never blocks
@@ -27,7 +26,6 @@ import com.chao.scenbox.ui.EditorScreen
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val scene = DreamTempleScene.build()
         val modelsOk = ModelManager.allPresent(this)
         // Real QNN engine when the model bundles are sideloaded,
         // honest stub otherwise. The engine does no heavy work in its
@@ -40,8 +38,11 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             MaterialTheme {
-                EditorScreen(
-                    initialScene = scene,
+                // Main screen: Chao's original idea — drawing pad on the
+                // right, spoken labels, AI painting on the left. The 3D
+                // box editor (ui/EditorScreen.kt) is kept in the code but
+                // no longer shown.
+                SketchScreen(
                     engine = engine,
                     modelsPresent = modelsOk,
                 )
