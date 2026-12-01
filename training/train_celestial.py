@@ -81,8 +81,10 @@ def find_images(data, workdir):
                 if ("celestial" in n.lower() or "training_set" in n.lower())
                 and n.lower() not in ("output",)]
         # Prefer a real zip, then a folder, then anything else that matched.
+        # (newest first, so a re-downloaded / v2 set wins over an old one)
         hits.sort(key=lambda n: (not zipfile.is_zipfile(os.path.join(here, n)),
-                                 not os.path.isdir(os.path.join(here, n))))
+                                 not os.path.isdir(os.path.join(here, n)),
+                                 -os.path.getmtime(os.path.join(here, n))))
         if not hits:
             print(f"No training frames found in {here}. This folder contains:")
             for n in names:
