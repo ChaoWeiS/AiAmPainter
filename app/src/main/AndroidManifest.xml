@@ -27,6 +27,14 @@
         android:label="Scene Box"
         android:supportsRtl="true"
         android:theme="@style/Theme.SceneBox">
+        <!-- REQUIRED for the NPU (found on the Pad, 2026-12-01): since
+             Android 12 an app may only dlopen() vendor libraries it
+             declares. QNN's HTP stub needs libcdsprpc.so (FastRPC) to
+             reach the Hexagon DSP; without this declaration device
+             creation fails with QNN_DEVICE_ERROR_INVALID_CONFIG.
+             Qualcomm's own sample apps declare these. -->
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

@@ -692,9 +692,11 @@ class QnnDiffusionEngine(
         try {
             val adsp = listOf(
                 nativeLibDir,
-                "/vendor/dsp/cdsp",
+                "/odm/lib/rfsa/adsp",
                 "/vendor/lib/rfsa/adsp",
                 "/system/lib/rfsa/adsp",
+                "/system/vendor/lib/rfsa/adsp",
+                "/vendor/dsp/cdsp",
                 "/vendor/dsp",
                 "/dsp",
             ).joinToString(";")
