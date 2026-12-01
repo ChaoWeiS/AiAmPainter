@@ -5,7 +5,8 @@ import com.chao.scenbox.scene.Scene
 
 /**
  * The AI generation contract. Everything the UI needs is here; the
- * NPU implementation is QnnDiffusionEngine.kt (stubbed — see that file).
+ * NPU implementation is QnnDiffusionEngine.kt (implemented —
+ * untested on device yet, see that file).
  *
  * Pipeline (Chao's rule — rough first, detail only when settled):
  *   1. ROUGH: 512x512, 1-4 steps, ~1-2 s. Composition only. Shown immediately.

@@ -7,12 +7,14 @@ is the alternative he asked for — build and test directly on the Pad.
 ## Option A — Cloud build (recommended first)
 
 1. Push this folder to a git repo (Chao's usual Claude/git flow).
-2. Build with Android Gradle Plugin 8.5.2 / Gradle 8.7 (see
+2. Build with Android Gradle Plugin 8.6.1 / Gradle 8.7 (see
    `gradle/wrapper/gradle-wrapper.properties`). JDK 17.
 3. Install the debug APK on the Pad: `adb install app-debug.apk`
    (or transfer the APK and tap it — enable "Install unknown apps").
 4. First launch will show the editor + "AI models not installed"
-   banner. That is expected: the scaffold has no NPU code wired yet.
+   banner. That is expected until the model bundles are sideloaded
+   (docs/MODELS.md) — the QNN engine is implemented, just waiting
+   for models.
 
 ## Option B — Build on the Pad with CodeAssist
 
@@ -39,10 +41,12 @@ CodeAssist cannot do (profiling, NDK work, QNN debugging).
    including pitch/roll), zoom levels Far/Mid/Close.
 2. **Model check:** sideload models, relaunch — banner changes to
    "Models found". If it does not, `ModelManager` lists the missing files.
-3. **NPU smoke test (after QnnDiffusionEngine.load() is implemented):**
-   one 512×512 text-to-image, no ControlNet, 20 steps. Time it.
-   Expect roughly: UNet ~59 ms/step → ~1.2 s + overhead. If it is
-   10× slower, the QNN EP is not engaged (check logcat for CPU fallback).
+3. **NPU smoke test (engine implemented, models sideloaded):**
+   tap Generate — one 512×512 run with the ControlNet hint, 12 steps
+   (refining) or Full detail for 20 steps. Time it. Expect roughly:
+   UNet ~59 ms + ControlNet ~42 ms per step → 12 steps ≈ 1.2 s,
+   20 steps ≈ 2.0 s of NPU time + VAE/text overhead. If it is 10×
+   slower, the QNN EP is not engaged (check logcat for CPU fallback).
 4. **ControlNet test:** same, with the Canny hint from the scene.
    Check the composition actually follows the boxes.
 5. **Rough→detail:** 4-step rough, then refine; move a box mid-refine

@@ -13,5 +13,8 @@ app/build/
 app/src/main/assets/models/*.bin
 app/src/main/assets/models/*.onnx
 app/src/main/assets/models/*.zip
+# Downloaded Qualcomm bundles + patch working area (GBs, device-specific).
+models-download/
+models/
 *.apk
 *.aab

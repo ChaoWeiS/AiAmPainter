@@ -1,10 +1,14 @@
 package com.chao.scenbox.ui
 
 import android.view.MotionEvent
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,17 +22,21 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import com.chao.scenbox.ai.DiffusionEngine
-import com.chao.scenbox.ai.GenerationStage
+import com.chao.scenbox.ai.GenerationPipeline
 import com.chao.scenbox.scene.DetailLevel
 import com.chao.scenbox.scene.Euler
 import com.chao.scenbox.scene.Grouping
@@ -71,19 +79,34 @@ import kotlin.math.sqrt
  *   gesture / camera detectors never fight our [GestureHandler] policy.
  * - Camera is driven in `onFrame` (position + lookAt(smooth=false) +
  *   setProjection(44°)) so the FOV is applied after the view attaches.
+ * - Two-finger camera moves go through a synchronous [SceneHolder],
+ *   NOT through `rememberUpdatedState`: touch ACTION_MOVE events arrive
+ *   faster than recomposition, and two-finger deltas are incremental —
+ *   applying each delta to a stale base scene lost every earlier delta,
+ *   so pinch/pan looked dead on device while 1-finger drags (bigger
+ *   deltas, partial accumulation) seemed to work. The holder is updated
+ *   synchronously on every touch event, so deltas accumulate correctly.
+ * - The left preview pane has its own `detectTransformGestures` handler
+ *   (drag pans, pinch zooms, twist rotates the same shared camera) for
+ *   fingers that land on the left instead of the 3D view, plus on-screen
+ *   Zoom in/out and Pan buttons as a fallback if gestures ever fail.
  *
- * Still TODO (generation, not this step):
- * 5. Generation stage badge + Stop refining / Full detail buttons,
- *    driven by GenerationPipeline.
- * 6. Left pane: show the AI preview bitmap when GenerationPipeline
- *    emits one; until then the flat 3D render + "preview is untextured"
- *    note (honest, as in the web app).
+ * Generation wired (QNN engine step — NOT tested on device yet):
+ * - Generation stage badge + Generate / Stop / Full detail buttons
+ *   in the left pane, driven by GenerationPipeline's StateFlow.
+ * - Left pane shows the AI preview bitmap when the pipeline emits
+ *   one; until then the flat 3D render + "preview is untextured"
+ *   note (honest, as in the web app).
+ * - A box edit (drag end / inspector slider release) cancels
+ *   refining and restarts at rough; a camera-only move restarts
+ *   rough too, flagged "View changed". Do NOT claim generation
+ *   works until a smoke test has run on the Pad.
  */
 
 /** Mutable drag state. Kept in a remembered holder (not Compose state)
  *  because the touch callback runs outside recomposition and may hold a
- *  stale closure — it reads scene/camera only through [rememberUpdatedState]
- *  refs and this holder, never through a captured `scene` value. */
+ *  stale closure — it reads scene/camera only through [SceneHolder]
+ *  and this holder, never through a captured `scene` value. */
 private class TouchState {
     var activeBoxId: String? = null
     var lastX: Float = 0f
@@ -94,7 +117,16 @@ private class TouchState {
     var lastAngleDeg: Float = 0f
     var lastDist: Float = 0f
     var twoFinger: Boolean = false
+    /** True once the current gesture actually moved (not just a tap). */
+    var moved: Boolean = false
 }
+
+/** The current scene, updated synchronously. Compose `scene` state is
+ *  kept in sync for recomposition, but touch handlers must read/write
+ *  this holder: `rememberUpdatedState` only refreshes on recomposition,
+ *  which lags touch events, and incremental two-finger deltas applied
+ *  to a stale base scene never accumulate (pinch/pan looked dead). */
+private class SceneHolder(var current: Scene)
 
 @Composable
 fun EditorScreen(
@@ -104,12 +136,25 @@ fun EditorScreen(
 ) {
     var scene by remember { mutableStateOf(initialScene) }
     var zoom by remember { mutableStateOf(DetailLevel.FAR) }
-    var stage by remember { mutableStateOf(GenerationStage.IDLE) }
     var selectedId by remember { mutableStateOf<String?>(null) }
 
-    // Refs for the touch callback (see TouchState doc): the first
-    // onTouchEvent lambda SceneView captures must still see fresh state.
-    val sceneRef = rememberUpdatedState(scene)
+    // Generation pipeline: drives the QNN engine, observed as state.
+    // The engine loads (when models are present) in the LaunchedEffect
+    // below — load() suspends and does its IO off the main thread.
+    val pipelineScope = rememberCoroutineScope()
+    val pipeline = remember(engine) { GenerationPipeline(engine, pipelineScope) }
+    val pipelineState by pipeline.state.collectAsState()
+
+    LaunchedEffect(modelsPresent) {
+        if (modelsPresent && !engine.isReady) {
+            engine.load()
+        }
+    }
+
+    // Synchronous scene holder (see SceneHolder doc): every touch /
+    // button edit reads and writes this, so incremental deltas always
+    // accumulate, even between recompositions.
+    val sceneHolder = remember { SceneHolder(initialScene) }
     val gestureHandler = remember { GestureHandler() }
     val touch = remember { TouchState() }
 
@@ -145,16 +190,71 @@ fun EditorScreen(
     val visible = scene.visibleAt(zoom)
     val selected = scene.objects.firstOrNull { it.id == selectedId }
 
+    /** Set the scene, updating the synchronous holder and Compose state
+     *  together. Every edit path (touch, buttons, inspector) must go
+     *  through here, or the holder and the UI drift apart. */
+    fun applyScene(next: Scene) {
+        sceneHolder.current = next
+        scene = next
+    }
+
     /** Apply a scene transform, always from the freshest scene. */
     fun updateScene(transform: (Scene) -> Scene) {
-        scene = transform(sceneRef.value)
+        applyScene(transform(sceneHolder.current))
+    }
+
+    /** Camera pan / zoom / twist from a two-finger gesture (px deltas).
+     *  Pan: the scene follows the fingers. Twist rotates the CAMERA
+     *  angle, never a box. Pinch zooms by changing camera distance
+     *  (distance / scale, clamped 9–55). Shared by the 3D view's
+     *  handleTouch and the left preview pane's transform gestures. */
+    fun applyCameraDelta(panDx: Float, panDy: Float, zoomScale: Float, rotationDeg: Float) {
+        val c = sceneHolder.current.camera
+        val worldPerPx = c.distance * 0.0016f
+        val right = SceneCamera.groundRight(c)
+        val toward = SceneCamera.groundTowardCamera(c)
+        val newTarget = Vec3(
+            c.target.x - right.x * panDx * worldPerPx + toward.x * panDy * worldPerPx,
+            c.target.y,
+            c.target.z - right.z * panDx * worldPerPx + toward.z * panDy * worldPerPx,
+        )
+        applyScene(sceneHolder.current.copy(camera = c.copy(
+            target = newTarget,
+            azimuthDeg = c.azimuthDeg + rotationDeg,
+            distance = (c.distance / zoomScale).coerceIn(9f, 55f),
+        )))
+    }
+
+    /** Zoom the camera by a fixed factor (on-screen fallback buttons):
+     *  factor < 1 zooms in (closer), > 1 zooms out. */
+    fun zoomCamera(factor: Float) {
+        val c = sceneHolder.current.camera
+        applyScene(sceneHolder.current.copy(camera = c.copy(
+            distance = (c.distance * factor).coerceIn(9f, 55f),
+        )))
+    }
+
+    /** Pan the camera target (on-screen fallback buttons). The units are
+     *  *target* deltas: positive `rightUnits` moves the content left
+     *  (same as dragging left), positive `towardUnits` moves it down. */
+    fun panTargetBy(rightUnits: Float, towardUnits: Float) {
+        val c = sceneHolder.current.camera
+        val right = SceneCamera.groundRight(c)
+        val toward = SceneCamera.groundTowardCamera(c)
+        applyScene(sceneHolder.current.copy(camera = c.copy(
+            target = Vec3(
+                c.target.x + right.x * rightUnits + toward.x * towardUnits,
+                c.target.y,
+                c.target.z + right.z * rightUnits + toward.z * towardUnits,
+            ),
+        )))
     }
 
     /** Raw MotionEvent -> GestureHandler policy -> scene/camera edits.
      *  Returns true (consumed) for every event so SceneView's built-in
      *  detectors never also orbit/pan the camera. */
     fun handleTouch(event: MotionEvent, hitResult: io.github.sceneview.collision.HitResult?): Boolean {
-        val cam = sceneRef.value.camera
+        val cam = sceneHolder.current.camera
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val hitId = hitResult?.nodeOrNull?.name
@@ -162,8 +262,9 @@ fun EditorScreen(
                 touch.activeBoxId = hitId
                 touch.lastX = event.getX(0)
                 touch.lastY = event.getY(0)
-                touch.dragSnapshot = sceneRef.value
+                touch.dragSnapshot = sceneHolder.current
                 touch.twoFinger = false
+                touch.moved = false
                 if (hitId != null) selectedId = hitId
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
@@ -171,7 +272,7 @@ fun EditorScreen(
                 // A second finger cancels any box slide already made:
                 // restore the pre-drag scene, as the web app does.
                 if (gestureHandler.boxDragWasUndone()) {
-                    touch.dragSnapshot?.let { scene = it }
+                    touch.dragSnapshot?.let { applyScene(it) }
                 }
                 touch.twoFinger = true
                 touch.centroidX = (event.getX(0) + event.getX(1)) / 2f
@@ -193,32 +294,16 @@ fun EditorScreen(
                         touch.lastAngleDeg = angle; touch.lastDist = dist
                         return true
                     }
-                    val worldPerPx = cam.distance * 0.0016f
-                    // Pan: drag the scene with the fingers. Target moves
-                    // opposite the centroid, along the ground plane.
                     val panDx = cx - touch.centroidX
                     val panDy = cy - touch.centroidY
-                    val right = SceneCamera.groundRight(cam)
-                    val toward = SceneCamera.groundTowardCamera(cam)
                     // Twist: rotate the CAMERA angle, never a box.
                     var dAngle = angle - touch.lastAngleDeg
                     if (dAngle > 180f) dAngle -= 360f
                     if (dAngle < -180f) dAngle += 360f
                     // Pinch: zoom by changing camera distance.
                     val scale = if (touch.lastDist > 0f) dist / touch.lastDist else 1f
-                    updateScene { current ->
-                        val c = current.camera
-                        val newTarget = Vec3(
-                            c.target.x - right.x * panDx * worldPerPx + toward.x * panDy * worldPerPx,
-                            c.target.y,
-                            c.target.z - right.z * panDx * worldPerPx + toward.z * panDy * worldPerPx,
-                        )
-                        current.copy(camera = c.copy(
-                            target = newTarget,
-                            azimuthDeg = c.azimuthDeg + dAngle,
-                            distance = (c.distance / scale).coerceIn(9f, 55f),
-                        ))
-                    }
+                    applyCameraDelta(panDx, panDy, scale, dAngle)
+                    touch.moved = true
                     touch.centroidX = cx; touch.centroidY = cy
                     touch.lastAngleDeg = angle; touch.lastDist = dist
                 } else if (gestureHandler.currentMode() == PointerMode.ONE_FINGER_BOX) {
@@ -228,6 +313,7 @@ fun EditorScreen(
                     touch.lastX = event.getX(0)
                     touch.lastY = event.getY(0)
                     if (dx == 0f && dy == 0f) return true
+                    touch.moved = true
                     val worldPerPx = cam.distance * 0.0016f
                     val right = SceneCamera.groundRight(cam)
                     val toward = SceneCamera.groundTowardCamera(cam)
@@ -242,6 +328,8 @@ fun EditorScreen(
                     val dy = event.getY(0) - touch.lastY
                     touch.lastX = event.getX(0)
                     touch.lastY = event.getY(0)
+                    if (dx == 0f && dy == 0f) return true
+                    touch.moved = true
                     updateScene { current ->
                         val c = current.camera
                         current.copy(camera = c.copy(
@@ -256,15 +344,30 @@ fun EditorScreen(
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP,
             MotionEvent.ACTION_CANCEL -> {
                 val wasBoxDrag = gestureHandler.currentMode() == PointerMode.ONE_FINGER_BOX
+                val wasOrbit = gestureHandler.currentMode() == PointerMode.ONE_FINGER_ORBIT
+                val wasCameraGesture = touch.twoFinger
                 val boxId = touch.activeBoxId
+                val moved = touch.moved
                 val remaining = if (event.actionMasked == MotionEvent.ACTION_CANCEL) 0
                     else event.pointerCount - 1
                 gestureHandler.onPointerUp(remaining)
                 touch.twoFinger = false
                 touch.activeBoxId = null
+                touch.moved = false
                 // A rider moved on its own may have left / joined an island.
                 if (wasBoxDrag && boxId != null) {
                     updateScene { SceneEdit.reparentRider(it, boxId) }
+                }
+                // Generation restarts only if the gesture actually moved
+                // something (a tap selects, it does not re-generate):
+                // a box drag restarts at rough, a camera move restarts
+                // rough too (new viewpoint -> new hint image).
+                if (moved && engine.isReady) {
+                    if (wasBoxDrag) {
+                        pipeline.onSceneChanged(sceneHolder.current)
+                    } else if (wasCameraGesture || wasOrbit) {
+                        pipeline.onCameraChanged(sceneHolder.current)
+                    }
                 }
             }
         }
@@ -278,28 +381,137 @@ fun EditorScreen(
                 "AI models not installed — editor works, generation disabled. See README > Models."
             } else if (!engine.isReady) {
                 "Models found — ${engine.statusMessage}"
+            } else if (pipelineState.stage == com.chao.scenbox.ai.GenerationStage.ERROR) {
+                "Generation failed: ${pipelineState.error ?: engine.statusMessage}"
             } else {
-                "NPU ready — stage: $stage"
+                "NPU ready — ${pipelineState.stage} ${pipelineState.stageLabel}" +
+                    if (pipelineState.totalSteps > 0) {
+                        " ${pipelineState.step}/${pipelineState.totalSteps}"
+                    } else {
+                        ""
+                    }
             },
             modifier = Modifier.fillMaxWidth().padding(8.dp),
         )
         Row(modifier = Modifier.weight(1f)) {
             // LEFT: preview pane (flat text preview until generation lands)
             Column(modifier = Modifier.weight(0.42f).padding(8.dp)) {
-                Text("Preview — ${scene.name} (camera synced with editor)")
-                Text("Zoom: $zoom — visible boxes: ${visible.size}")
-                Text(
-                    "Camera: az ${"%.0f".format(scene.camera.azimuthDeg)}° " +
-                        "el ${"%.0f".format(scene.camera.elevationDeg)}° " +
-                        "dist ${"%.0f".format(scene.camera.distance)} — FOV ${"%.0f".format(scene.camera.fovDeg)}°",
-                )
-                Text("Sun: ${"%.0f".format(scene.camera.sunAzimuthDeg)}° — preview is untextured until AI generation lands")
+                // The preview text block is itself touchable: drag pans,
+                // pinch zooms, twist rotates the SAME shared camera as the
+                // 3D view — for fingers that land on the left instead of
+                // the 3D view (pinching here did nothing before).
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pointerInput(Unit) {
+                            detectTransformGestures(
+                                onGestureEnd = {
+                                    // Camera moved: new viewpoint -> new hint.
+                                    if (engine.isReady) {
+                                        pipeline.onCameraChanged(sceneHolder.current)
+                                    }
+                                },
+                            ) { _, pan, zoom, rotation ->
+                                applyCameraDelta(pan.x, pan.y, zoom, rotation)
+                            }
+                        },
+                ) {
+                    Column {
+                        Text("Preview — ${scene.name} (camera synced with editor)")
+                        Text("Zoom: $zoom — visible boxes: ${visible.size}")
+                        Text(
+                            "Camera: az ${"%.0f".format(scene.camera.azimuthDeg)}° " +
+                                "el ${"%.0f".format(scene.camera.elevationDeg)}° " +
+                                "dist ${"%.0f".format(scene.camera.distance)} — FOV ${"%.0f".format(scene.camera.fovDeg)}°",
+                        )
+                        if (pipelineState.preview != null) {
+                            Image(
+                                bitmap = pipelineState.preview!!.asImageBitmap(),
+                                contentDescription = "AI-painted preview",
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(1f)
+                                    .padding(top = 4.dp),
+                            )
+                            Text(
+                                "AI preview — ${pipelineState.stage} · ${pipelineState.stageLabel}" +
+                                    if (pipelineState.totalSteps > 0) {
+                                        " · step ${pipelineState.step}/${pipelineState.totalSteps}"
+                                    } else {
+                                        ""
+                                    },
+                            )
+                        } else {
+                            Text("Sun: ${"%.0f".format(scene.camera.sunAzimuthDeg)}° — preview is untextured until AI generation lands")
+                        }
+                        Text("Drag here: pan · pinch: zoom · twist: rotate camera")
+                    }
+                }
+                // Generation controls: rough first, detail on demand.
+                // Moving a box restarts at rough automatically.
+                Row(modifier = Modifier.padding(top = 8.dp)) {
+                    Button(
+                        onClick = { pipeline.generate(sceneHolder.current) },
+                        enabled = modelsPresent && engine.isReady && !pipeline.isGenerating,
+                    ) { Text("Generate") }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Button(
+                        onClick = { pipeline.stopRefining() },
+                        enabled = pipeline.isGenerating,
+                    ) { Text("Stop") }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Button(
+                        onClick = { pipeline.requestFullDetail(sceneHolder.current) },
+                        enabled = modelsPresent && engine.isReady && !pipeline.isGenerating,
+                    ) { Text("Full detail") }
+                }
+                if (pipelineState.stage == com.chao.scenbox.ai.GenerationStage.ERROR) {
+                    Text(
+                        "Generation failed: ${pipelineState.error ?: "unknown error"}",
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
                 Row(modifier = Modifier.padding(top = 8.dp)) {
                     Button(onClick = { zoom = DetailLevel.FAR }) { Text("Far") }
                     Spacer(modifier = Modifier.width(4.dp))
                     Button(onClick = { zoom = DetailLevel.MID }) { Text("Mid") }
                     Spacer(modifier = Modifier.width(4.dp))
                     Button(onClick = { zoom = DetailLevel.CLOSE }) { Text("Close") }
+                }
+                // On-screen camera fallback: Zoom in/out and Pan buttons,
+                // so zoom/pan work even if a pinch/pan gesture is ever
+                // swallowed again.
+                Row(modifier = Modifier.padding(top = 8.dp)) {
+                    Button(onClick = {
+                        zoomCamera(0.8f)
+                        if (engine.isReady) pipeline.onCameraChanged(sceneHolder.current)
+                    }) { Text("Zoom in") }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Button(onClick = {
+                        zoomCamera(1.25f)
+                        if (engine.isReady) pipeline.onCameraChanged(sceneHolder.current)
+                    }) { Text("Zoom out") }
+                }
+                Row(modifier = Modifier.padding(top = 4.dp)) {
+                    Button(onClick = {
+                        panTargetBy(2f, 0f)
+                        if (engine.isReady) pipeline.onCameraChanged(sceneHolder.current)
+                    }) { Text("←") }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Button(onClick = {
+                        panTargetBy(-2f, 0f)
+                        if (engine.isReady) pipeline.onCameraChanged(sceneHolder.current)
+                    }) { Text("→") }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Button(onClick = {
+                        panTargetBy(0f, -2f)
+                        if (engine.isReady) pipeline.onCameraChanged(sceneHolder.current)
+                    }) { Text("↑") }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Button(onClick = {
+                        panTargetBy(0f, 2f)
+                        if (engine.isReady) pipeline.onCameraChanged(sceneHolder.current)
+                    }) { Text("↓") }
                 }
                 Text("Boxes (tap to select):", modifier = Modifier.padding(top = 8.dp))
                 LazyColumn(modifier = Modifier.weight(1f)) {
@@ -333,7 +545,10 @@ fun EditorScreen(
                         // Drive the shared camera every frame: position +
                         // lookAt + 44° FOV. onFrame runs after the view is
                         // attached, so setProjection actually applies.
-                        val cam = sceneRef.value.camera
+                        // Read through the synchronous holder so the camera
+                        // follows touch edits immediately, not on the next
+                        // recomposition.
+                        val cam = sceneHolder.current.camera
                         val eye = SceneCamera.eyePosition(cam)
                         cameraNode.position = Position(eye.x, eye.y, eye.z)
                         cameraNode.lookAt(
@@ -370,7 +585,12 @@ fun EditorScreen(
                 Inspector(
                     selected = selected,
                     scene = scene,
-                    onSceneChange = { newScene -> scene = newScene },
+                    onSceneChange = { newScene -> applyScene(newScene) },
+                    // A slider release is a scene edit: cancel refining,
+                    // restart at rough (only once per release, not per tick).
+                    onEditFinished = {
+                        if (engine.isReady) pipeline.onSceneChanged(sceneHolder.current)
+                    },
                 )
             }
         }
@@ -397,6 +617,7 @@ private fun Inspector(
     selected: SceneObject?,
     scene: Scene,
     onSceneChange: (Scene) -> Unit,
+    onEditFinished: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -405,7 +626,7 @@ private fun Inspector(
             .verticalScroll(rememberScrollState())
             .padding(top = 8.dp),
     ) {
-        Text("1 finger on a box: move · empty space: orbit · 2 fingers: pan + twist camera · pinch: zoom")
+        Text("1 finger on a box: move · empty space: orbit · 2 fingers: pan + twist camera · pinch: zoom · Left preview: drag pans, pinch zooms · Zoom/Pan buttons on the left")
         if (selected == null) {
             Text("Tap a box in 3D or in the list to select it.")
             return
@@ -420,31 +641,31 @@ private fun Inspector(
                     else -> ""
                 },
         )
-        LabeledSlider("X", selected.position.x, -20f..20f) { v ->
+        LabeledSlider("X", selected.position.x, -20f..20f, onEditFinished) { v ->
             onSceneChange(SceneEdit.setPosition(scene, selected.id, selected.position.copy(x = v)))
         }
-        LabeledSlider("Y (lift)", selected.position.y, -6f..15f) { v ->
+        LabeledSlider("Y (lift)", selected.position.y, -6f..15f, onEditFinished) { v ->
             onSceneChange(SceneEdit.setPosition(scene, selected.id, selected.position.copy(y = v)))
         }
-        LabeledSlider("Z", selected.position.z, -15f..15f) { v ->
+        LabeledSlider("Z", selected.position.z, -15f..15f, onEditFinished) { v ->
             onSceneChange(SceneEdit.setPosition(scene, selected.id, selected.position.copy(z = v)))
         }
-        LabeledSlider("Width", selected.size.x, 0.3f..45f) { v ->
+        LabeledSlider("Width", selected.size.x, 0.3f..45f, onEditFinished) { v ->
             onSceneChange(SceneEdit.setSize(scene, selected.id, selected.size.copy(x = v)))
         }
-        LabeledSlider("Height", selected.size.y, 0.3f..45f) { v ->
+        LabeledSlider("Height", selected.size.y, 0.3f..45f, onEditFinished) { v ->
             onSceneChange(SceneEdit.setSize(scene, selected.id, selected.size.copy(y = v)))
         }
-        LabeledSlider("Depth", selected.size.z, 0.3f..45f) { v ->
+        LabeledSlider("Depth", selected.size.z, 0.3f..45f, onEditFinished) { v ->
             onSceneChange(SceneEdit.setSize(scene, selected.id, selected.size.copy(z = v)))
         }
-        LabeledSlider("Yaw", selected.rotation.yaw, -180f..180f) { v ->
+        LabeledSlider("Yaw", selected.rotation.yaw, -180f..180f, onEditFinished) { v ->
             onSceneChange(SceneEdit.setRotation(scene, selected.id, selected.rotation.copy(yaw = v)))
         }
-        LabeledSlider("Pitch", selected.rotation.pitch, -90f..90f) { v ->
+        LabeledSlider("Pitch", selected.rotation.pitch, -90f..90f, onEditFinished) { v ->
             onSceneChange(SceneEdit.setRotation(scene, selected.id, selected.rotation.copy(pitch = v)))
         }
-        LabeledSlider("Roll", selected.rotation.roll, -90f..90f) { v ->
+        LabeledSlider("Roll", selected.rotation.roll, -90f..90f, onEditFinished) { v ->
             onSceneChange(SceneEdit.setRotation(scene, selected.id, selected.rotation.copy(roll = v)))
         }
     }
@@ -455,6 +676,7 @@ private fun LabeledSlider(
     label: String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
+    onFinished: (() -> Unit)? = null,
     onChange: (Float) -> Unit,
 ) {
     Row(modifier = Modifier.fillMaxWidth()) {
@@ -462,6 +684,7 @@ private fun LabeledSlider(
         Slider(
             value = value,
             onValueChange = onChange,
+            onValueChangeFinished = onFinished,
             valueRange = range,
             modifier = Modifier.weight(1f),
         )
