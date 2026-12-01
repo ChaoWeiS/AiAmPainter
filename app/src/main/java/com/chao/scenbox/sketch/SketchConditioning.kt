@@ -32,9 +32,6 @@ object SketchConditioning {
 
     const val SIZE = 512
 
-    /** Line width of a stroke in the 512px hint. Canny edges are 1-2 px. */
-    private const val HINT_STROKE_PX = 2.5f
-
     val NEGATIVE_PROMPT = "blurry, lowres, text, watermark, signature, deformed, ugly, sketch lines"
 
     fun renderHint(sketch: Sketch): Bitmap {
@@ -44,17 +41,20 @@ object SketchConditioning {
         val paint = Paint().apply {
             color = Color.WHITE
             style = Paint.Style.STROKE
-            strokeWidth = HINT_STROKE_PX
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
             isAntiAlias = true
         }
         for (stroke in sketch.strokes) {
+            // Brush size shows in the hint too, but kept edge-like: a big
+            // brush is a bolder line, not a filled blob.
+            val px = (stroke.width * SIZE * 0.6f).coerceIn(1.5f, 8f)
+            paint.strokeWidth = px
             val pts = stroke.points
             if (pts.size == 1) {
                 // A tap: a dot still marks something.
                 paint.style = Paint.Style.FILL
-                canvas.drawCircle(pts[0].x * SIZE, pts[0].y * SIZE, HINT_STROKE_PX, paint)
+                canvas.drawCircle(pts[0].x * SIZE, pts[0].y * SIZE, px, paint)
                 paint.style = Paint.Style.STROKE
                 continue
             }

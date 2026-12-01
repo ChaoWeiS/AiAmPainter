@@ -20,7 +20,15 @@ package com.chao.scenbox.sketch
  */
 data class SketchPoint(val x: Float, val y: Float)
 
-data class Stroke(val id: Long, val points: List<SketchPoint>)
+/**
+ * [width] is the brush width as a fraction of the canvas side, so it
+ * looks the same on screen and in the 512px hint.
+ */
+data class Stroke(val id: Long, val points: List<SketchPoint>, val width: Float = DEFAULT_BRUSH)
+
+const val DEFAULT_BRUSH = 0.006f
+const val MIN_BRUSH = 0.002f
+const val MAX_BRUSH = 0.04f
 
 data class SketchLabel(
     val id: Long,
@@ -55,9 +63,43 @@ data class Sketch(
         return strokes.filter { it.id !in named }
     }
 
-    fun addStroke(points: List<SketchPoint>): Sketch {
+    fun addStroke(points: List<SketchPoint>, width: Float = DEFAULT_BRUSH): Sketch {
         if (points.isEmpty()) return this
-        return copy(strokes = strokes + Stroke(nextId, points), nextId = nextId + 1)
+        return copy(
+            strokes = strokes + Stroke(nextId, points, width.coerceIn(MIN_BRUSH, MAX_BRUSH)),
+            nextId = nextId + 1,
+        )
+    }
+
+    /**
+     * Stroke eraser: removes every stroke the eraser path passes over
+     * (within [radius], canvas fractions). Labels left with no strokes
+     * disappear. Returns this unchanged if nothing was hit.
+     */
+    fun eraseAlong(path: List<SketchPoint>, radius: Float): Sketch {
+        if (path.isEmpty()) return this
+        val hit = HashSet<Long>()
+        for (stroke in strokes) {
+            val r = radius + stroke.width / 2f
+            val r2 = r * r
+            outer@ for (p in stroke.points) {
+                for (e in path) {
+                    val dx = p.x - e.x
+                    val dy = p.y - e.y
+                    if (dx * dx + dy * dy <= r2) {
+                        hit.add(stroke.id)
+                        break@outer
+                    }
+                }
+            }
+        }
+        if (hit.isEmpty()) return this
+        return copy(
+            strokes = strokes.filter { it.id !in hit },
+            labels = labels
+                .map { it.copy(strokeIds = it.strokeIds - hit) }
+                .filter { it.strokeIds.isNotEmpty() },
+        )
     }
 
     /**

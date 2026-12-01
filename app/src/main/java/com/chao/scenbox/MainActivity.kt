@@ -1,6 +1,7 @@
 package com.chao.scenbox
 
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
@@ -8,6 +9,7 @@ import com.chao.scenbox.ai.DiffusionEngine
 import com.chao.scenbox.ai.ModelManager
 import com.chao.scenbox.ai.QnnDiffusionEngine
 import com.chao.scenbox.ai.StubDiffusionEngine
+import com.chao.scenbox.sketch.PenInput
 import com.chao.scenbox.ui.SketchScreen
 
 /**
@@ -48,5 +50,13 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    /** Xiaomi pen gestures arrive as key events (see sketch/PenInput.kt).
+     *  Only pen gesture codes are consumed; everything else (typing in
+     *  the label box, back) passes through untouched. */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (PenInput.handleKey(event)) return true
+        return super.dispatchKeyEvent(event)
     }
 }

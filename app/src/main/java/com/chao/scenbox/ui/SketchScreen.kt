@@ -54,6 +54,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke as DrawStroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -64,6 +65,11 @@ import com.chao.scenbox.ai.GenerationStage
 import com.chao.scenbox.ai.ModelImporter
 import com.chao.scenbox.ai.ModelManager
 import com.chao.scenbox.ai.QnnDiffusionEngine
+import com.chao.scenbox.sketch.DEFAULT_BRUSH
+import com.chao.scenbox.sketch.MAX_BRUSH
+import com.chao.scenbox.sketch.MIN_BRUSH
+import com.chao.scenbox.sketch.PenGesture
+import com.chao.scenbox.sketch.PenInput
 import com.chao.scenbox.sketch.Sketch
 import com.chao.scenbox.sketch.SketchConditioning
 import com.chao.scenbox.sketch.SketchPoint
@@ -218,6 +224,24 @@ fun SketchScreen(
         if (granted) startListening() else micPermission.launch(Manifest.permission.RECORD_AUDIO)
     }
 
+    // --- Pen tools: pen / eraser, brush size, Xiaomi pen gestures --------
+    var erasing by remember { mutableStateOf(false) }
+    var brush by remember { mutableStateOf(DEFAULT_BRUSH) }
+    fun changeBrush(factor: Float) {
+        brush = (brush * factor).coerceIn(MIN_BRUSH, MAX_BRUSH)
+        erasing = false
+    }
+    LaunchedEffect(Unit) {
+        PenInput.gestures.collect { gesture ->
+            when (gesture) {
+                PenGesture.DOUBLE_TAP, PenGesture.TOGGLE_ERASER -> erasing = !erasing
+                PenGesture.SQUEEZE -> onMicTapped()
+                PenGesture.SLIDE_UP -> changeBrush(BRUSH_STEP)
+                PenGesture.SLIDE_DOWN -> changeBrush(1f / BRUSH_STEP)
+            }
+        }
+    }
+
     // What the AI would get right now (shown when there's no painting yet).
     val hintPreview: Bitmap = remember(sketch) { SketchConditioning.renderHint(sketch) }
     val promptPreview = remember(sketch) { SketchConditioning.buildPrompt(sketch) }
@@ -318,7 +342,15 @@ fun SketchScreen(
                 ) {
                     SketchCanvas(
                         sketch = sketch,
-                        onStroke = { pts -> sketch = sketch.addStroke(pts) },
+                        erasing = erasing,
+                        brush = brush,
+                        onStroke = { pts, erase ->
+                            sketch = if (erase) {
+                                sketch.eraseAlong(pts, ERASER_RADIUS)
+                            } else {
+                                sketch.addStroke(pts, brush)
+                            }
+                        },
                         modifier = Modifier.aspectRatio(1f, matchHeightConstraintsFirst = true),
                     )
                 }
@@ -356,11 +388,36 @@ fun SketchScreen(
                         enabled = typedLabel.isNotBlank(),
                     ) { Text("Name") }
                 }
-                Row(modifier = Modifier.padding(top = 4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+                    if (!erasing) Button(onClick = {}) { Text("✏️ Pen") }
+                    else OutlinedButton(onClick = { erasing = false }) { Text("✏️ Pen") }
+                    Spacer(Modifier.width(4.dp))
+                    if (erasing) Button(onClick = {}) { Text("Eraser") }
+                    else OutlinedButton(onClick = { erasing = true }) { Text("Eraser") }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = { changeBrush(1f / BRUSH_STEP) }, enabled = brush > MIN_BRUSH) { Text("−") }
+                    Box(
+                        modifier = Modifier.size(40.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        // Brush preview dot, at a scale that fits the box.
+                        Box(
+                            Modifier
+                                .size((4f + 32f * (brush - MIN_BRUSH) / (MAX_BRUSH - MIN_BRUSH)).dp)
+                                .background(Color(0xFF333333), CircleShape),
+                        )
+                    }
+                    OutlinedButton(onClick = { changeBrush(BRUSH_STEP) }, enabled = brush < MAX_BRUSH) { Text("+") }
+                    Spacer(Modifier.width(8.dp))
                     OutlinedButton(onClick = { sketch = sketch.undo() }, enabled = !sketch.isEmpty) { Text("Undo") }
                     Spacer(Modifier.width(4.dp))
                     OutlinedButton(onClick = { sketch = sketch.clear() }, enabled = !sketch.isEmpty) { Text("Clear") }
                 }
+                Text(
+                    "Pen: double-press = eraser · squeeze = name it · slide = brush size" +
+                        (PenInput.lastSeen?.let { "\nLast pen input: $it" } ?: "\nNo pen gesture received yet"),
+                    modifier = Modifier.padding(top = 2.dp),
+                )
                 // Style: one row of toggles.
                 Row(
                     modifier = Modifier.padding(top = 4.dp),
@@ -401,11 +458,15 @@ fun SketchScreen(
 @Composable
 private fun SketchCanvas(
     sketch: Sketch,
-    onStroke: (List<SketchPoint>) -> Unit,
+    erasing: Boolean,
+    brush: Float,
+    onStroke: (points: List<SketchPoint>, erase: Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var current by remember { mutableStateOf<List<SketchPoint>?>(null) }
+    var currentErasing by remember { mutableStateOf(false) }
     val latestOnStroke by rememberUpdatedState(onStroke)
+    val latestErasing by rememberUpdatedState(erasing)
     val textPaint = remember {
         android.graphics.Paint().apply {
             isAntiAlias = true
@@ -425,6 +486,14 @@ private fun SketchCanvas(
                     val h = size.height.toFloat().coerceAtLeast(1f)
                     fun norm(o: Offset) = SketchPoint((o.x / w).coerceIn(0f, 1f), (o.y / h).coerceIn(0f, 1f))
                     val pts = mutableListOf(norm(down.position))
+                    // Erase if the eraser tool is on, the pen's eraser end
+                    // is used, or a pen side button is held while drawing.
+                    val erase = latestErasing ||
+                        down.type == PointerType.Eraser ||
+                        currentEvent.buttons.isSecondaryPressed ||
+                        currentEvent.buttons.isTertiaryPressed
+                    if (down.type == PointerType.Eraser) PenInput.noteSeen("pen eraser end")
+                    currentErasing = erase
                     down.consume()
                     current = pts.toList()
                     while (true) {
@@ -441,13 +510,14 @@ private fun SketchCanvas(
                         change.consume()
                     }
                     current = null
-                    latestOnStroke(pts.toList())
+                    latestOnStroke(pts.toList(), erase)
                 }
             },
     ) {
         val w = size.width
         val h = size.height
-        val strokeStyle = DrawStroke(width = 4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        fun styleFor(width: Float) =
+            DrawStroke(width = (width * w).coerceAtLeast(1.5f), cap = StrokeCap.Round, join = StrokeJoin.Round)
 
         fun pathOf(points: List<SketchPoint>): Path = Path().apply {
             moveTo(points[0].x * w, points[0].y * h)
@@ -458,13 +528,23 @@ private fun SketchCanvas(
             val label = sketch.labelOf(stroke.id)
             val color = label?.let { labelColor(it.colorIndex) } ?: Color(0xFF333333)
             if (stroke.points.size == 1) {
-                drawCircle(color, radius = 3.dp.toPx(), center = Offset(stroke.points[0].x * w, stroke.points[0].y * h))
+                drawCircle(
+                    color,
+                    radius = (stroke.width * w / 2f).coerceAtLeast(2f),
+                    center = Offset(stroke.points[0].x * w, stroke.points[0].y * h),
+                )
             } else {
-                drawPath(pathOf(stroke.points), color, style = strokeStyle)
+                drawPath(pathOf(stroke.points), color, style = styleFor(stroke.width))
             }
         }
         current?.let { pts ->
-            if (pts.size > 1) drawPath(pathOf(pts), Color(0xFF333333), style = strokeStyle)
+            if (pts.size > 1) {
+                if (currentErasing) {
+                    drawPath(pathOf(pts), Color(0x55E53935), style = styleFor(ERASER_RADIUS * 2f))
+                } else {
+                    drawPath(pathOf(pts), Color(0xFF333333), style = styleFor(brush))
+                }
+            }
         }
         // Label names above their strokes.
         for (label in sketch.labels) {
@@ -484,3 +564,9 @@ private val LABEL_COLORS = listOf(
 private fun labelColor(index: Int): Color = LABEL_COLORS[index.mod(LABEL_COLORS.size)]
 
 private const val AUTO_REPAINT_DELAY_MS = 900L
+
+/** Brush size changes by this factor per pen slide / +/− tap. */
+private const val BRUSH_STEP = 1.3f
+
+/** Eraser reach, as a fraction of the canvas side. */
+private const val ERASER_RADIUS = 0.02f
