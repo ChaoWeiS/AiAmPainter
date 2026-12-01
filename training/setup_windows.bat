@@ -27,7 +27,7 @@ pip install --no-cache-dir ^
 
 echo.
 echo [3/3] Diffusers + LoRA tools ...
-pip install diffusers transformers accelerate peft safetensors pillow || goto :fail
+pip install diffusers transformers accelerate peft safetensors pillow numpy yt-dlp imageio-ffmpeg || goto :fail
 
 echo.
 python -c "import torch; ok=torch.cuda.is_available(); print('GPU found:', ok, torch.cuda.get_device_name(0) if ok else '')"

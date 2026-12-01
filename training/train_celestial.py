@@ -37,11 +37,11 @@ from torchvision import transforms
 
 BASE = "stable-diffusion-v1-5/stable-diffusion-v1-5"
 TRIGGER = "celestialxianxia style"
-SAMPLE_PROMPTS = [
-    f"{TRIGGER}, wooden pillars, balcony over a sea of clouds, waterfall",
-    f"{TRIGGER}, ancient chinese pagoda on a cliff, lanterns at night, moon",
-    f"{TRIGGER}, woman in flowing white hanfu on a snowy terrace",
-    f"{TRIGGER}, white crane flying past tiered temples in mist",
+SAMPLE_SUBJECTS = [
+    "wooden pillars, balcony over a sea of clouds, waterfall",
+    "ancient chinese pagoda on a cliff, lanterns at night, moon",
+    "woman in flowing white hanfu on a snowy terrace",
+    "white crane flying past tiered temples in mist",
 ]
 NEGATIVE = "line art, sketch, monochrome, blurry, lowres, text, watermark, deformed"
 
@@ -63,6 +63,8 @@ def parse_args():
     p.add_argument("--merge-scale", type=float, default=0.9,
                    help="how strongly the style is baked into the merged model")
     p.add_argument("--seed", type=int, default=1234)
+    p.add_argument("--trigger", default=None,
+                   help="style word; default: read from the captions (text before the first comma)")
     return p.parse_args()
 
 
@@ -172,6 +174,13 @@ def main():
 
     items = find_images(args.data, args.out)
     print(f"{len(items)} training images")
+    trigger = args.trigger
+    if not trigger:
+        from collections import Counter
+        heads = Counter(c.split(",")[0].strip() for _, c in items if c)
+        trigger = heads.most_common(1)[0][0] if heads else TRIGGER
+    print(f"style word: '{trigger}'")
+    sample_prompts = [f"{trigger}, {s}" for s in SAMPLE_SUBJECTS]
 
     print("Loading Stable Diffusion 1.5 (first run downloads ~2 GB)...")
     pipe = StableDiffusionPipeline.from_pretrained(
@@ -231,7 +240,7 @@ def main():
         sp.set_progress_bar_config(disable=True)
         imgs = []
         with torch.autocast("cuda", dtype=amp_dtype):
-            for i, prompt in enumerate(SAMPLE_PROMPTS):
+            for i, prompt in enumerate(sample_prompts):
                 g = torch.Generator(device=dev).manual_seed(42 + i)
                 imgs.append(sp(prompt, negative_prompt=NEGATIVE, num_inference_steps=20,
                                guidance_scale=7.5, generator=g).images[0])

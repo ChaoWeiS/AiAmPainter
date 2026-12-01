@@ -33,3 +33,16 @@ for Windows (ROCm 7.2.1).
 
 The training frames come from another creator's video — keep the
 trained style for personal use.
+
+## Making a new style set from videos
+
+`make_dataset.bat --name mystyle <video link> [<link> ...]` — or put
+links in `links.txt` and/or video files in `videos\`, then run it.
+It downloads each link (one video per link, max 5 per run), takes one
+frame from the middle of every shot, crops square (watermark-safe),
+drops blurry frames and repeats, captions each frame with BLIP on the
+GPU as `mystyle style, <description>`, and writes
+`mystyle_training_set.zip`. Check a few captions, then run `train.bat`
+(it uses the newest set and reads the style word from the captions).
+
+Only use videos you have the right to use, and keep results personal.
