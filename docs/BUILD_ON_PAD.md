@@ -44,8 +44,9 @@ CodeAssist cannot do (profiling, NDK work, QNN debugging).
 3. **NPU smoke test (engine implemented, models sideloaded):**
    tap Generate — one 512×512 run with the ControlNet hint, 12 steps
    (refining) or Full detail for 20 steps. Time it. Expect roughly:
-   UNet ~59 ms + ControlNet ~42 ms per step → 12 steps ≈ 1.2 s,
-   20 steps ≈ 2.0 s of NPU time + VAE/text overhead. If it is 10×
+   UNet ~59 ms + ControlNet ~42 ms per run, run twice per step (CFG
+   uncond + cond) → 12 steps ≈ 2.4 s, 20 steps ≈ 4.0 s of NPU time +
+   VAE/text overhead. If it is 10×
    slower, the QNN EP is not engaged (check logcat for CPU fallback).
 4. **ControlNet test:** same, with the Canny hint from the scene.
    Check the composition actually follows the boxes.

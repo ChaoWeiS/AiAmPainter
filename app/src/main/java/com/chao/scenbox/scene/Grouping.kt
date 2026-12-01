@@ -56,12 +56,38 @@ object Grouping {
             // parentAfter.position already includes the island's move,
             // so the rider keeps its (rotated) offset from the new centre.
             position = parentAfter.position + newOffset,
-            rotation = Euler(
-                yaw = rider.rotation.yaw + (parentAfter.rotation.yaw - parentBefore.rotation.yaw),
-                pitch = rider.rotation.pitch + (parentAfter.rotation.pitch - parentBefore.rotation.pitch),
-                roll = rider.rotation.roll + (parentAfter.rotation.roll - parentBefore.rotation.roll),
-            ),
+            // Compose the rotations, don't add the angles: adding
+            // yaw/pitch/roll deltas is only right when the island turns
+            // about ONE axis. Pitch an island that is already yawed and
+            // the summed angles tilt the pavilion the wrong way, so it
+            // no longer sits flat on the deck it rides on.
+            rotation = toEuler(multiply(
+                multiply(rotationMatrix(parentAfter.rotation), transpose(rotationMatrix(parentBefore.rotation))),
+                rotationMatrix(rider.rotation),
+            )),
         )
+    }
+
+    /**
+     * Inverse of [rotationMatrix] (R = Ry·Rx·Rz), in degrees. From the
+     * matrix: m[1][2] = -sin(pitch), m[0][2] / m[2][2] give yaw,
+     * m[1][0] / m[1][1] give roll. At pitch ±90° (gimbal lock) roll is
+     * folded into yaw.
+     */
+    internal fun toEuler(m: Array<FloatArray>): Euler {
+        val sp = (-m[1][2]).coerceIn(-1f, 1f)
+        val pitch = kotlin.math.asin(sp)
+        val yaw: Float
+        val roll: Float
+        if (kotlin.math.abs(sp) < 0.9999f) {
+            yaw = kotlin.math.atan2(m[0][2], m[2][2])
+            roll = kotlin.math.atan2(m[1][0], m[1][1])
+        } else {
+            yaw = kotlin.math.atan2(-m[2][0], m[0][0])
+            roll = 0f
+        }
+        val toDeg = 180f / kotlin.math.PI.toFloat()
+        return Euler(yaw = yaw * toDeg, pitch = pitch * toDeg, roll = roll * toDeg)
     }
 
     /** Rotate [v] by the delta between [from] and [to] orientations. */

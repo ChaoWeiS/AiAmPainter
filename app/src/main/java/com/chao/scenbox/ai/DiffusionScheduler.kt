@@ -42,6 +42,16 @@ class DiffusionScheduler(
     private var sigmas: FloatArray = floatArrayOf()
     private val modelOutputs = ArrayList<FloatArray>()
 
+    /**
+     * The model's estimate of the FINAL clean latent (x0) at the last
+     * [step]. Decoding this gives a clean, if soft, picture of where the
+     * run is heading — much better for the rough / refining previews
+     * than decoding the still-noisy current latent, which at step 4 of
+     * 12 is mostly noise. Free: the solver computes it anyway.
+     */
+    var lastDenoised: FloatArray? = null
+        private set
+
     val initNoiseSigma: Float
         get() = if (schedulerKind == SchedulerKind.EULER_DISCRETE && sigmas.isNotEmpty()) {
             sigmas[0]
@@ -67,6 +77,7 @@ class DiffusionScheduler(
 
     fun setTimesteps(numInferenceSteps: Int) {
         modelOutputs.clear()
+        lastDenoised = null
         val steps = numInferenceSteps.coerceIn(1, numTrainTimesteps)
         // Matches HF: np.linspace(0, num_train_timesteps - 1, steps + 1).round()[::-1][:-1]
         timesteps = IntArray(steps) { idx ->
@@ -122,6 +133,7 @@ class DiffusionScheduler(
             FloatArray(sample.size) { i -> (sample[i] - sigmaS0 * modelOutput[i]) / alphaS0 }
         }
         modelOutputs.add(x0Pred)
+        lastDenoised = x0Pred
         if (modelOutputs.size > 2) {
             modelOutputs.removeAt(0)
         }
@@ -167,6 +179,7 @@ class DiffusionScheduler(
         val sigma = sigmas[stepIndex]
         val sigmaNext = sigmas[stepIndex + 1]
         val dt = sigmaNext - sigma
+        lastDenoised = FloatArray(sample.size) { i -> sample[i] - sigma * modelOutput[i] }
         return FloatArray(sample.size) { i -> sample[i] + modelOutput[i] * dt }
     }
 

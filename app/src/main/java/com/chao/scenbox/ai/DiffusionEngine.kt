@@ -9,7 +9,7 @@ import com.chao.scenbox.scene.Scene
  * untested on device yet, see that file).
  *
  * Pipeline (Chao's rule — rough first, detail only when settled):
- *   1. ROUGH: 512x512, 1-4 steps, ~1-2 s. Composition only. Shown immediately.
+ *   1. ROUGH: 512x512, preview after step 4 (~0.8 s lab time). Composition only.
  *   2. REFINING: progressively more steps / detail while the layout is
  *      still. Labelled stages: Composition -> Stone -> Roofs ->
  *      Waterfalls -> Lanterns -> Mist.

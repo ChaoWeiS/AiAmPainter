@@ -10,14 +10,18 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Rough -> refining -> detailed, with cancellation on scene edits.
  *
  * State machine (mirrors the web app, which Chao approved):
- *   IDLE -> ROUGH (1-4 steps, ~1-2 s) -> REFINING (more steps, labelled
- *   stages) -> DETAILED (full pass, button or auto after stillness)
+ *   IDLE -> ROUGH (preview after step 4, ~0.8 s lab time) -> REFINING (more steps, labelled
+ *   stages) -> DETAILED (full pass, Full detail button; auto-detail
+ *   after stillness is not implemented yet)
  *   Any scene edit (box move/rotate/lift/resize, add/delete/duplicate)
  *   -> cancel current job, back to ROUGH.
  *   Camera-only changes (orbit/pan/zoom/twist) do NOT cancel the
@@ -59,6 +63,24 @@ class GenerationPipeline(
 
     private var job: Job? = null
 
+    /**
+     * Only one generation may touch the engine at a time. Cancelling a
+     * job does NOT stop it instantly: the blocking ORT call it is in
+     * (a UNet / ControlNet / VAE run) finishes first, and only then
+     * does ensureActive() throw. Without this lock a box drag started
+     * a second run while the first was still inside that call — both
+     * runs then shared the engine's one DiffusionScheduler (corrupting
+     * its multistep history) and competed for the NPU.
+     */
+    private val engineLock = Mutex()
+
+    /**
+     * Bumped on every start / stop. Progress and errors from an older
+     * run are dropped, so a cancelled run that is still finishing its
+     * last step can't overwrite the new run's stage or preview.
+     */
+    private val generation = AtomicLong(0)
+
     val stageLabels = listOf(
         "Composition", "Stone texture", "Roofs",
         "Waterfalls", "Lanterns", "Mist",
@@ -93,21 +115,25 @@ class GenerationPipeline(
     }
 
     fun stopRefining() {
+        generation.incrementAndGet()
         job?.cancel()
         _state.update { it.copy(stage = GenerationStage.STOPPED, stageLabel = "Stopped") }
     }
 
     private fun start(scene: Scene, fullDetail: Boolean) {
+        val token = generation.incrementAndGet()
         if (!engine.isReady) {
             _state.update {
                 it.copy(stage = GenerationStage.ERROR, error = engine.statusMessage)
             }
             return
         }
+        job?.cancel()
         job = scope.launch {
             try {
                 // Hint render is CPU work (software projection + Canny):
-                // keep it off the main thread.
+                // keep it off the main thread. Done before taking the
+                // lock so it overlaps the previous run's last step.
                 val hint = withContext(Dispatchers.Default) {
                     ControlNetConditioning.renderHint(scene)
                 }
@@ -116,25 +142,31 @@ class GenerationPipeline(
                     cannyHint = hint,
                     prompt = ControlNetConditioning.buildPrompt(scene, scene.style),
                 )
-                engine.generate(
-                    request = request,
-                    roughSteps = 4,
-                    fullSteps = if (fullDetail) 20 else 12,
-                ) { progress ->
-                    _state.update {
-                        it.copy(
-                            stage = progress.stage,
-                            stageLabel = progress.stageLabel,
-                            step = progress.step,
-                            totalSteps = progress.totalSteps,
-                            preview = progress.preview ?: it.preview,
-                            error = null,
-                        )
+                // Waits (cancellably) for any previous run to fully stop.
+                engineLock.withLock {
+                    if (generation.get() != token) return@withLock
+                    engine.generate(
+                        request = request,
+                        roughSteps = 4,
+                        fullSteps = if (fullDetail) 20 else 12,
+                    ) { progress ->
+                        if (generation.get() != token) return@generate
+                        _state.update {
+                            it.copy(
+                                stage = progress.stage,
+                                stageLabel = progress.stageLabel,
+                                step = progress.step,
+                                totalSteps = progress.totalSteps,
+                                preview = progress.preview ?: it.preview,
+                                error = null,
+                            )
+                        }
                     }
                 }
                 // generate() already emits DETAILED on its final step.
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
+                if (generation.get() != token) return@launch
                 _state.update {
                     it.copy(
                         stage = GenerationStage.ERROR,

@@ -24,6 +24,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.IntBuffer
+import kotlin.math.roundToInt
 
 /**
  * ONNX Runtime QNN execution-provider implementation of [DiffusionEngine]
@@ -110,10 +111,11 @@ import java.nio.IntBuffer
  *   to check is the exact error: a missing QNN device means the
  *   plugin library did not register; an EPContext error again means
  *   the context binary itself is incompatible with QAIRT 2.51.
- * - Per-step timings on this page are the "For Galaxy" figures
- *   (UNet ~59 ms, ControlNet ~42 ms / step), not the Gen 5 figures
- *   the old scaffold quoted (~22 ms ControlNet). 20 steps ≈ 2.0 s
- *   NPU time + VAE/text overhead, before any session or decode cost.
+ * - Per-step timings are the "For Galaxy" lab figures (UNet ~59 ms,
+ *   ControlNet ~42 ms per RUN). Classifier-free guidance runs both
+ *   twice per step (uncond + cond), so one step ≈ 2 × (59 + 42) ≈
+ *   200 ms: 12 steps ≈ 2.4 s, 20 steps ≈ 4.0 s of NPU time, plus
+ *   ~126 ms per VAE preview decode (3 previews + final per run).
  */
 class QnnDiffusionEngine(
     private val context: Context,
@@ -173,16 +175,12 @@ class QnnDiffusionEngine(
                 val baseDir = ModelManager.modelsDir(context)
                 val sdDir = File(baseDir, "stable_diffusion_v1_5")
                 val cnDir = File(baseDir, "controlnet_canny")
-                if (sdDir != null) {
-                    for ((subName, spec) in parseMetadataFile(File(sdDir, "metadata.json"))) {
-                        parsed[subName] = spec
-                    }
+                for ((subName, spec) in parseMetadataFile(File(sdDir, "metadata.json"))) {
+                    parsed[subName] = spec
                 }
-                if (cnDir != null) {
-                    for ((subName, spec) in parseMetadataFile(File(cnDir, "metadata.json"))) {
-                        if (subName == "controlnet" || subName == "unet") {
-                            parsed[subName] = spec
-                        }
+                for ((subName, spec) in parseMetadataFile(File(cnDir, "metadata.json"))) {
+                    if (subName == "controlnet" || subName == "unet") {
+                        parsed[subName] = spec
                     }
                 }
                 specs = parsed
@@ -199,12 +197,12 @@ class QnnDiffusionEngine(
                 //    the SD bundle (falls back to a built-in mapping if
                 //    they are absent — generation still runs, prompts
                 //    just tokenize less precisely).
-                val vocab = listOfNotNull(
-                    sdDir?.let { File(it, "vocab.json") },
+                val vocab = listOf(
+                    File(sdDir, "vocab.json"),
                     File(ModelManager.modelsDir(context), "vocab.json"),
                 ).firstOrNull { it.exists() }
-                val merges = listOfNotNull(
-                    sdDir?.let { File(it, "merges.txt") },
+                val merges = listOf(
+                    File(sdDir, "merges.txt"),
                     File(ModelManager.modelsDir(context), "merges.txt"),
                 ).firstOrNull { it.exists() }
                 tokenizer = ClipTokenizer(vocab, merges)
@@ -310,9 +308,12 @@ class QnnDiffusionEngine(
             latents = sched.step(combined, i, latents)
 
             val done = i + 1
+            // Intermediate previews decode the model's x0 estimate (see
+            // DiffusionScheduler.lastDenoised), not the noisy latent.
+            val previewLatents = if (done == steps) latents else (sched.lastDenoised ?: latents)
             when {
                 done == roughSteps -> {
-                    lastPreview = runVae(sess, sp, latents)
+                    lastPreview = runVae(sess, sp, previewLatents)
                     onProgress(GenerationProgress(GenerationStage.ROUGH, done, steps, "Rough sketch", lastPreview))
                 }
                 done == steps -> {
@@ -320,7 +321,7 @@ class QnnDiffusionEngine(
                     onProgress(GenerationProgress(GenerationStage.DETAILED, done, steps, "Detailed", lastPreview))
                 }
                 done == steps / 2 || done == (steps * 3) / 4 -> {
-                    lastPreview = runVae(sess, sp, latents)
+                    lastPreview = runVae(sess, sp, previewLatents)
                     val label = when {
                         done < steps * 0.6f -> "Composition"
                         done < steps * 0.85f -> "Stone texture"
@@ -481,10 +482,21 @@ class QnnDiffusionEngine(
             val bytes = ByteBuffer.allocateDirect(data.size * 2).order(ByteOrder.nativeOrder())
             val shorts = bytes.asShortBuffer()
             for (i in data.indices) {
-                val q = ((data[i] / scale) + zp).toInt().coerceIn(0, 65535)
+                // Round to nearest: toInt() truncated toward zero, a
+                // systematic bias of up to one quant step (and a
+                // different one for negative values) on every input.
+                val q = ((data[i] / scale) + zp).roundToInt().coerceIn(0, 65535)
                 shorts.put(i, q.toShort())
             }
             OnnxTensor.createTensor(env, shorts, spec.shape)
+        } else if (spec.dtype == "int32") {
+            // e.g. a timestep the graph takes as an integer: passing a
+            // float tensor to an int32 input fails at session.run.
+            OnnxTensor.createTensor(
+                env,
+                IntBuffer.wrap(IntArray(data.size) { data[it].roundToInt() }),
+                spec.shape,
+            )
         } else {
             // ORT has no createTensor(env, FloatArray, shape):
             // the Buffer overloads are the only ones taking a shape,

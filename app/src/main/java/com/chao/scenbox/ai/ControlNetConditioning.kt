@@ -207,18 +207,77 @@ object ControlNetConditioning {
         return if (len < 1e-6f) Vec3(0f, 0f, 1f) else Vec3(v.x / len, v.y / len, v.z / len)
     }
 
-    /** Prompt builder: scene objects -> text, style -> style suffix. */
+    /**
+     * Prompt builder: scene objects -> text, style -> style suffix.
+     *
+     * CLIP reads at most 77 tokens (75 after BOS/EOS) and the tokenizer
+     * silently drops the rest. The old builder put all ~19 paint hints
+     * FIRST (~200 tokens), so the style, the sun and the quality words
+     * were always cut off — the model never saw them. Now the parts
+     * that must survive (subject, style, sun, quality) go first, and
+     * de-duplicated object hints fill whatever budget is left,
+     * biggest masses first (they matter most for the composition).
+     *
+     * The sun is described in words relative to the CAMERA ("sunlight
+     * from the left", "backlit") — CLIP does not understand "azimuth
+     * 35 degrees", and what matters for the painting is where the sun
+     * is in the picture, not on the compass.
+     */
     fun buildPrompt(scene: Scene, style: String): String {
-        val objects = scene.objects
-            .filter { it.kind.name != "CLOUD_SEA" }
-            .joinToString(", ") { it.paintHint }
         val styleSuffix = when (style) {
             "golden-hour" -> "golden hour light, warm low sun, long soft shadows"
             "moonlit-blue" -> "moonlit blue night, cool light, glowing lanterns"
-            else -> "soft ink and mist, muted colours, dreamlike, slow light" // ink-mist
+            else -> "soft ink and mist, muted colours, dreamlike" // ink-mist
         }
-        val sun = "sun from azimuth ${scene.camera.sunAzimuthDeg.toInt()} degrees"
-        return "celestial Chinese mountain-temple world above a sea of clouds, " +
-            "$objects, $styleSuffix, $sun, photorealistic, cinematic"
+        val head = listOf(
+            "celestial chinese mountain temple world above a sea of clouds",
+            styleSuffix,
+            sunPhrase(scene.camera.sunAzimuthDeg, scene.camera.azimuthDeg),
+            "photorealistic, cinematic",
+        )
+        var used = head.sumOf { estimateClipTokens(it) + 1 }
+        val hints = scene.objects
+            .filter { it.kind != ObjectKind.CLOUD_SEA && it.paintHint.isNotBlank() }
+            .sortedByDescending { it.size.x * it.size.y * it.size.z }
+            .map { it.paintHint.trim() }
+            .distinct()
+        val picked = ArrayList<String>()
+        for (hint in hints) {
+            val cost = estimateClipTokens(hint) + 1
+            if (used + cost > PROMPT_TOKEN_BUDGET) continue
+            picked.add(hint)
+            used += cost
+        }
+        return (head.take(1) + picked + head.drop(1)).joinToString(", ")
     }
+
+    /** Sun direction relative to the view, as words CLIP understands. */
+    internal fun sunPhrase(sunAzimuthDeg: Float, cameraAzimuthDeg: Float): String {
+        // Both azimuths use the same convention (0 = +Z, positive toward
+        // +X), so sun-minus-camera is the sun's angle from the viewer:
+        // 0 = behind the viewer, ±180 = behind the scene, +90 = right.
+        var rel = (sunAzimuthDeg - cameraAzimuthDeg) % 360f
+        if (rel > 180f) rel -= 360f
+        if (rel < -180f) rel += 360f
+        return when {
+            kotlin.math.abs(rel) <= 45f -> "front-lit, sunlight from behind the viewer"
+            kotlin.math.abs(rel) >= 135f -> "backlit, sun behind the scene, glowing rim light"
+            rel > 0f -> "sunlight from the right, shadows falling left"
+            else -> "sunlight from the left, shadows falling right"
+        }
+    }
+
+    /**
+     * Conservative CLIP token estimate without loading the vocab: one
+     * token per word, one more for long words (BPE splits them), one
+     * per comma. Erring high only drops a hint, never the head.
+     */
+    internal fun estimateClipTokens(text: String): Int =
+        text.split(' ', '-').filter { it.isNotBlank() }.sumOf { w ->
+            val word = w.trimEnd(',')
+            (if (word.length > 7) 2 else 1) + (if (w.endsWith(',')) 1 else 0)
+        }
+
+    /** CLIP's 77 minus BOS/EOS, minus a small safety margin. */
+    private const val PROMPT_TOKEN_BUDGET = 70
 }

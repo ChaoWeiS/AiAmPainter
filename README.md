@@ -111,9 +111,10 @@ projection (no Filament offscreen render needed); the prompt is built
 from the objects' paint hints + style + sun direction. Full details,
 links and sizes: `docs/MODELS.md`.
 
-Pipeline: rough (VAE decode after step 4 of one run) → refining
+Pipeline: rough (VAE decode of the x0 estimate after step 4 of one run) → refining
 (labelled stages: Composition → Stone → Roofs → Waterfalls →
-Lanterns → Mist) → detailed (button, or auto after stillness). Any
+Lanterns → Mist) → detailed (Full detail button — auto-detail after
+stillness is NOT implemented yet). Any
 box edit cancels refining and restarts at rough. Camera-only moves
 restart rough too (new viewpoint → new hint image), flagged in the
 UI as "View changed".
@@ -123,8 +124,12 @@ UI as "View changed".
   physics. True reflections come from the 3D renderer, not the model.
 - The per-step timings quoted in `docs/MODELS.md` (~59 ms UNet step)
   are Qualcomm's lab numbers, not measurements on Chao's Pad.
-- Rough pass: this build decodes the SD 1.5 latent after step 4 (a
-  "noisy sketch" rough). A true 1–4 step rough needs an SD-Turbo/LCM
+- Rough pass: this build decodes the model's x0 (denoised) estimate
+  after step 4 of the SD 1.5 run — soft and blurry, but not noise.
+  Only two refining labels are emitted so far (Composition, Stone
+  texture), not the six listed above.
+- Speed: CFG runs UNet + ControlNet twice per step, so lab numbers
+  give ~200 ms/step: 12 steps ≈ 2.4 s, 20 steps ≈ 4.0 s NPU time. A true 1–4 step rough needs an SD-Turbo/LCM
   checkpoint converted the same way — still open, see
   `docs/MODELS.md` §5.
 - The web app's "Generate" was simulated (resolution/blur over time),

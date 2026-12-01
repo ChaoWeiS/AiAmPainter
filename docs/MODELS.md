@@ -67,7 +67,9 @@ Target device: **Xiaomi Pad 8 Pro — Snapdragon 8 Elite (SM8750, Hexagon v79), 
   w8a16 — NOT the Gen 5 figures the old scaffold quoted):
   SD 1.5 text encoder **1.712 ms**, UNet **59.169 ms/step**, VAE
   **126.393 ms**; ControlNet **41.714 ms/step**. So 20 steps ≈
-  20 × (59 + 42) ms ≈ **2.0 s** NPU time + VAE/text overhead. These are
+  20 × 2 × (59 + 42) ms ≈ **4.0 s** NPU time (classifier-free guidance
+  runs UNet + ControlNet twice per step: uncond + cond) + VAE/text
+  overhead. These are
   lab numbers, not measurements on Chao's Pad.
 - **ORT version risk — HIT on run #13, fixed by switching to the
   plugin EP:** the bundles' `release_assets.json` lists ONNX
@@ -178,7 +180,8 @@ not a "rough sketch". A true 1–4 step rough pass needs an SD-Turbo /
 LCM checkpoint converted the same QNN way. For the first build this
 app uses option (b): one SD 1.5 run, with the VAE decoded at step 4
 for the rough preview, at ~50% / ~75% for refining previews, and at
-the end for the detailed image. It is a "noisy sketch" rough, not a
+the end for the detailed image. Previews decode the x0 (denoised)
+estimate, so the rough is soft rather than noisy — but it is not a
 Turbo rough — decide after the first timing run whether (a)
 Turbo/LCM for rough + SD 1.5 img2img for detail is worth it. Do not
 buy/build around (a) until that checkpoint is in hand.
