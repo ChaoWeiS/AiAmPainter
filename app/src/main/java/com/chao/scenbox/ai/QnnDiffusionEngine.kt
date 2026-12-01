@@ -233,9 +233,16 @@ class QnnDiffusionEngine(
                     "vae" to files["stable_diffusion_v1_5"]?.get("vae"),
                 )
                 val newSessions = mutableMapOf<String, OrtSession>()
+                val bundleOf = mapOf(
+                    "text_encoder" to "stable_diffusion_v1_5",
+                    "vae" to "stable_diffusion_v1_5",
+                    "controlnet" to "controlnet_canny",
+                    "unet" to "controlnet_canny",
+                )
                 for ((subName, file) in sessionFiles) {
-                    val f = file
+                    val original = file
                         ?: throw IllegalStateException("Model file missing for $subName")
+                    val f = patchedWrapperFor(original, bundleOf.getValue(subName))
                     val t0 = SystemClock.elapsedRealtime()
                     newSessions[subName] = createSession(env, f)
                     Log.i(TAG, "Session $subName created in ${SystemClock.elapsedRealtime() - t0} ms")
@@ -581,6 +588,38 @@ class QnnDiffusionEngine(
             }
         }
         throw lastError ?: IllegalStateException("Could not create session for ${file.name}")
+    }
+
+    /**
+     * The app needs the PATCHED .onnx wrappers (INT16 `*_i16` graph I/O,
+     * see scripts/patch_qnn_onnx_wrappers.py) — ORT's Java API can't
+     * create UINT16 tensors. Chao imported the wrappers straight from the
+     * Qualcomm zip (unpatched; seen on the Pad: "Unknown input name
+     * latent_i16"), and he has no Python on the Pad to run the script.
+     *
+     * So the patched wrappers for the pinned v0.67.0 "For Galaxy" bundles
+     * ship in the APK (assets/patched_wrappers/, generated in CI from the
+     * official zips by the patch script — a few KB each). They are written
+     * next to the .bin as `<name>.patched.onnx` (the wrapper loads
+     * `./<name>.bin` relative to its own folder) and that file is used.
+     * The user's original .onnx is never modified. If the user's own
+     * wrapper is already patched (contains `_i16`), it is used as is.
+     */
+    private fun patchedWrapperFor(original: File, bundleId: String): File {
+        val bytes = original.readBytes()
+        if (String(bytes, Charsets.ISO_8859_1).contains("_i16")) return original
+        val assetPath = "patched_wrappers/$bundleId/${original.parentFile!!.name}/${original.name}"
+        val patched = try {
+            context.assets.open(assetPath).use { it.readBytes() }
+        } catch (e: Exception) {
+            throw IllegalStateException(
+                "${original.name} is not patched and no bundled patched wrapper exists ($assetPath)", e,
+            )
+        }
+        val target = File(original.parentFile, original.nameWithoutExtension + ".patched.onnx")
+        if (!target.exists() || !target.readBytes().contentEquals(patched)) target.writeBytes(patched)
+        Log.i(TAG, "Using bundled patched wrapper for $bundleId/${original.name} (${patched.size} B)")
+        return target
     }
 
     /**
