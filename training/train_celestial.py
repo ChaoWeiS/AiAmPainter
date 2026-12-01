@@ -48,7 +48,8 @@ NEGATIVE = "line art, sketch, monochrome, blurry, lowres, text, watermark, defor
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--data", required=True, help="training zip or folder (jpg + txt captions)")
+    p.add_argument("--data", default="auto",
+                   help="training zip or folder (jpg + txt captions); 'auto' = find it next to this script")
     p.add_argument("--out", default="output")
     p.add_argument("--steps", type=int, default=1500)
     p.add_argument("--batch", type=int, default=2)
@@ -72,6 +73,25 @@ def find_images(data, workdir):
     """Accepts the frames however they arrived: a .zip, a folder, a folder
     holding the .zip (browsers/Windows sometimes unpack downloads), nested
     subfolders, any image extension case."""
+    if data == "auto":
+        # Look next to this script for anything named like the frames.
+        here = os.path.dirname(os.path.abspath(__file__))
+        names = sorted(os.listdir(here))
+        hits = [n for n in names
+                if ("celestial" in n.lower() or "training_set" in n.lower())
+                and n.lower() not in ("output",)]
+        # Prefer a real zip, then a folder, then anything else that matched.
+        hits.sort(key=lambda n: (not zipfile.is_zipfile(os.path.join(here, n)),
+                                 not os.path.isdir(os.path.join(here, n))))
+        if not hits:
+            print(f"No training frames found in {here}. This folder contains:")
+            for n in names:
+                fp = os.path.join(here, n)
+                kind = "folder" if os.path.isdir(fp) else f"{os.path.getsize(fp):,} bytes"
+                print(f"  {n!r}  ({kind})")
+            raise SystemExit("Send this list to Claude.")
+        data = os.path.join(here, hits[0])
+        print(f"Using training frames: {hits[0]!r}")
     data = os.path.abspath(data)
     if not os.path.exists(data):
         raise SystemExit(f"Training frames not found: {data}")
@@ -90,7 +110,9 @@ def find_images(data, workdir):
         if zipfile.is_zipfile(data):
             roots.append(extract(data))
         else:
-            raise SystemExit(f"{data} is a file but not a zip.")
+            raise SystemExit(f"{data!r} is a file but not a complete zip "
+                             f"({os.path.getsize(data):,} bytes) — the download may be unfinished. "
+                             "Download it again.")
     else:
         roots.append(data)
         # A zip sitting inside the folder (e.g. the download was wrapped).
