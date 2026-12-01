@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -103,7 +104,8 @@ fun SketchScreen(
     val pipeline = remember(activeEngine) { GenerationPipeline(activeEngine, scope) }
     val pipelineState by pipeline.state.collectAsState()
 
-    LaunchedEffect(modelsPresentState, activeEngine) {
+    var loadAttempt by remember { mutableStateOf(0) }
+    LaunchedEffect(modelsPresentState, activeEngine, loadAttempt) {
         if (modelsPresentState && !activeEngine.isReady) activeEngine.load()
     }
 
@@ -220,7 +222,9 @@ fun SketchScreen(
     val hintPreview: Bitmap = remember(sketch) { SketchConditioning.renderHint(sketch) }
     val promptPreview = remember(sketch) { SketchConditioning.buildPrompt(sketch) }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    // safeDrawingPadding: targetSdk 35 draws edge-to-edge, so without it
+    // the status line sits under the clock / status bar.
+    Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
         Text(
             text = when {
                 !modelsPresentState -> "AI models not installed — drawing and voice work; the left side shows what the AI will get."
@@ -284,6 +288,14 @@ fun SketchScreen(
                             "Import models again and pick controlnet_canny (or a folder holding both).",
                         modifier = Modifier.padding(top = 4.dp),
                     )
+                }
+                if (modelsPresentState && !activeEngine.isReady &&
+                    activeEngine.statusMessage.startsWith("AI failed")
+                ) {
+                    Button(
+                        onClick = { loadAttempt++ },
+                        modifier = Modifier.padding(top = 8.dp),
+                    ) { Text("Retry loading AI") }
                 }
                 importStatus?.let { Text(it, modifier = Modifier.padding(top = 4.dp)) }
                 Text(

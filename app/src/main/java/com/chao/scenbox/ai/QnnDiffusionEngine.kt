@@ -536,9 +536,6 @@ class QnnDiffusionEngine(
         // not opts.addQnn(...) — that was the built-in EP, which rejects
         // the v0.67.0 bundles' EPContext nodes. Pattern follows
         // onnxruntime-qnn's own SimpleTest.kt.
-        val opts = OrtSession.SessionOptions()
-        opts.setIntraOpNumThreads(4)
-        opts.setInterOpNumThreads(1)
         val nativeLibDir = context.applicationInfo.nativeLibraryDir
         val qnnDevices = env.epDevices.filter { it.epName == getQnnPluginEpName() }
         if (qnnDevices.isEmpty()) {
@@ -546,15 +543,34 @@ class QnnDiffusionEngine(
                 "QNN plugin EP advertised no devices — is this a Snapdragon device?",
             )
         }
-        opts.addExecutionProvider(
-            qnnDevices,
-            mapOf(
-                "backend_type" to "htp",
-                "backend_path" to "$nativeLibDir/libQnnHtp.so",
-                "htp_performance_mode" to "burst",
-            ),
-        )
-        return env.createSession(file.absolutePath, opts)
+        // The plugin EP accepts EITHER backend_type OR backend_path —
+        // setting both fails with "Only one of 'backend_type' and
+        // 'backend_path' should be set" (seen on the Pad, 2026-12-01).
+        // Prefer the explicit path to the HTP backend that qnn-runtime
+        // 2.51.0 extracted into nativeLibraryDir; fall back to letting
+        // the plugin find it by type if that path is missing or refused.
+        val htpPath = File(nativeLibDir, "libQnnHtp.so")
+        val attempts = buildList {
+            if (htpPath.exists()) add(mapOf("backend_path" to htpPath.absolutePath))
+            add(mapOf("backend_type" to "htp"))
+        }
+        var lastError: Exception? = null
+        for (backend in attempts) {
+            val opts = OrtSession.SessionOptions()
+            opts.setIntraOpNumThreads(4)
+            opts.setInterOpNumThreads(1)
+            try {
+                opts.addExecutionProvider(qnnDevices, backend + ("htp_performance_mode" to "burst"))
+                val session = env.createSession(file.absolutePath, opts)
+                Log.i(TAG, "Session ${file.name} created with $backend")
+                return session
+            } catch (e: Exception) {
+                Log.w(TAG, "Session ${file.name} failed with $backend: ${e.message}")
+                runCatching { opts.close() }
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("Could not create session for ${file.name}")
     }
 
     /**

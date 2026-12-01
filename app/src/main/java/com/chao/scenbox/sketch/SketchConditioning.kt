@@ -112,6 +112,22 @@ object SketchConditioning {
             cy > 2f / 3f -> "bottom"
             else -> ""
         }
+        // A line spanning the canvas (horizon, sea, ground) is "across",
+        // not "in the center" — that misled the model in the first test.
+        if (wide && !tall) {
+            return when (v) {
+                "top" -> "across the top"
+                "bottom" -> "across the bottom"
+                else -> "across the middle"
+            }
+        }
+        if (tall && !wide) {
+            return when (h) {
+                "left" -> "along the left side"
+                "right" -> "along the right side"
+                else -> "down the middle"
+            }
+        }
         return when {
             h.isEmpty() && v.isEmpty() -> if (wide && tall) "filling the scene" else "in the center"
             v.isEmpty() -> "on the $h"
