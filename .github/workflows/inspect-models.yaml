@@ -1,0 +1,73 @@
+# One-off diagnostic: download the Qualcomm AI Hub bundles the app uses
+# and print what their EPContext wrappers / metadata actually say, before
+# and after the patch script. No secrets, no artifacts kept.
+name: Inspect NPU models
+on:
+  push:
+    branches: [claude/inspect-models]
+  workflow_dispatch:
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -q onnx
+      - name: Download bundles
+        run: |
+          B=https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models
+          curl -sSL -o sd.zip "$B/stable_diffusion_v1_5/releases/v0.67.0/stable_diffusion_v1_5-precompiled_qnn_onnx-w8a16-qualcomm_snapdragon_8_elite_for_galaxy.zip"
+          curl -sSL -o cn.zip "$B/controlnet_canny/releases/v0.67.0/controlnet_canny-precompiled_qnn_onnx-w8a16-qualcomm_snapdragon_8_elite_for_galaxy.zip"
+          mkdir sd cn && unzip -q sd.zip -d sd && unzip -q cn.zip -d cn
+          find sd cn -maxdepth 3 | head -60
+          curl -sSL https://huggingface.co/qualcomm/Stable-Diffusion-v1.5/resolve/main/release_assets.json -o ra.json || true
+          python - <<'PY'
+          import json
+          try:
+              d=json.load(open("ra.json"))
+              s=json.dumps(d)
+              import re
+              print("tool_versions:", json.dumps(d.get("tool_versions", d.get("releases", "?")))[:1500])
+              print("chipsets mentioned:", sorted(set(re.findall(r"qualcomm[_-][a-z0-9_\-]+", s)))[:80])
+          except Exception as e:
+              print("release_assets read failed", e)
+          PY
+      - name: Inspect wrappers (original)
+        run: |
+          python - <<'PY'
+          import onnx, glob, json, os
+          for f in sorted(glob.glob("sd/**/*.onnx", recursive=True) + glob.glob("cn/**/*.onnx", recursive=True)):
+              m = onnx.load(f, load_external_data=False)
+              print("=====", f, "opset", [(o.domain, o.version) for o in m.opset_import], "ir", m.ir_version)
+              print(" producer:", m.producer_name, m.producer_version)
+              for n in m.graph.node:
+                  if n.op_type == "EPContext":
+                      attrs = {}
+                      for a in n.attribute:
+                          v = onnx.helper.get_attribute_value(a)
+                          if isinstance(v, bytes): v = v[:120]
+                          attrs[a.name] = v
+                      print(" EPContext domain:", n.domain, "attrs:", attrs)
+                      print("  inputs:", list(n.input)[:6], "... outputs:", list(n.output)[:4])
+                  else:
+                      print(" node:", n.op_type, list(n.input)[:2], "->", list(n.output)[:2])
+              bins = [p for p in os.listdir(os.path.dirname(f)) if p.endswith(".bin")]
+              print(" sibling bins:", bins)
+          for meta in glob.glob("*/**/metadata.json", recursive=True):
+              d = json.load(open(meta))
+              print("=====", meta, {k: v for k, v in d.items() if k != "model_files"})
+          PY
+      - name: Inspect after patch script
+        run: |
+          for d in $(find sd cn -type d -name "*_onnx"); do python scripts/patch_qnn_onnx_wrappers.py "$d" >/dev/null; done
+          python - <<'PY'
+          import onnx, glob
+          for f in sorted(glob.glob("sd/**/text_encoder.onnx", recursive=True)):
+              m = onnx.load(f, load_external_data=False)
+              print("PATCHED", f, "ir", m.ir_version, "opset", [(o.domain, o.version) for o in m.opset_import])
+              for n in m.graph.node:
+                  print(" ", n.op_type, n.domain, list(n.input), "->", list(n.output),
+                        {a.name: onnx.helper.get_attribute_value(a) for a in n.attribute if a.name != "ep_cache_context" or True} if n.op_type=="EPContext" else "")
+              print(" graph inputs:", [(i.name, i.type.tensor_type.elem_type) for i in m.graph.input])
+          PY
