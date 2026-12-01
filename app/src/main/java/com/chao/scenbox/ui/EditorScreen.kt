@@ -3,8 +3,7 @@ package com.chao.scenbox.ui
 import android.view.MotionEvent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,10 +30,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import com.chao.scenbox.ai.DiffusionEngine
 import com.chao.scenbox.ai.GenerationPipeline
@@ -58,13 +55,34 @@ import kotlin.math.atan2
 import kotlin.math.sqrt
 
 /**
- * Split screen, mirroring the web prototype:
+ * Split screen on wide screens (Pad landscape), mirroring the web
+ * prototype:
  *   LEFT  — preview (AI-painted image when ready; flat 3D render until then)
  *   RIGHT — 3D box editor (SceneView / Filament, synced camera)
  *
  * Both panes share ONE CameraState (see scene/SceneModel.kt): the left
  * preview and the right 3D editor use one camera — same position, angle,
  * distance, target and 44° FOV. There is no separate "preview camera".
+ *
+ * On narrow screens (phone portrait, width < 600dp) the panes stack
+ * vertically instead — preview on top, 3D editor next (fixed 320dp
+ * height), inspector and boxes list below — and the WHOLE screen
+ * scrolls vertically, so nothing is cut off at the bottom.
+ *
+ * GESTURE ZONES — this is deliberate, do not re-add a handler outside
+ * the 3D pane:
+ * - ONLY the 3D SceneView pane captures gestures: 1-finger box-move /
+ *   orbit, 2-finger pan / twist camera / pinch zoom.
+ * - Everything outside it is normal app UI: tap, scroll, slide, with
+ *   NO camera side-effects. The left preview pane used to have its
+ *   own detectTransformGestures handler (added in the pinch fix); it
+ *   swallowed the vertical drags that should scroll the boxes list,
+ *   so on a phone the left side could not be scrolled down at all
+ *   while the right side (inspector) scrolled fine. That handler is
+ *   GONE. Camera control outside the 3D pane is via the labelled
+ *   Zoom in / Zoom out and Pan buttons only.
+ * - There is no parent-level pointerInput / touch handler anywhere in
+ *   this screen — gestures cannot leak across panes.
  *
  * Wired (SceneView 4.18.0, verified against the 4.18.0 sources jar —
  * NOT guessed; see docs in the code):
@@ -87,21 +105,11 @@ import kotlin.math.sqrt
  *   so pinch/pan looked dead on device while 1-finger drags (bigger
  *   deltas, partial accumulation) seemed to work. The holder is updated
  *   synchronously on every touch event, so deltas accumulate correctly.
- * - The left preview pane has its own transform-gesture handler
- *   (drag pans, pinch zooms, twist rotates the same shared camera) for
- *   fingers that land on the left instead of the 3D view, plus on-screen
- *   Zoom in/out and Pan buttons as a fallback if gestures ever fail.
- *   It uses detectTransformGestures in a loop: that API has no
- *   gesture-end callback in Compose 1.7, but it returns when the
- *   gesture ends, so the pipeline is notified once after each
- *   return. (An explicit awaitEachGesture loop was tried in run #9
- *   and failed to compile — those functions live in
- *   androidx.compose.foundation.gestures, not ui.input.pointer.)
  *
  * Generation wired (QNN engine step — NOT tested on device yet):
  * - Generation stage badge + Generate / Stop / Full detail buttons
- *   in the left pane, driven by GenerationPipeline's StateFlow.
- * - Left pane shows the AI preview bitmap when the pipeline emits
+ *   in the preview pane, driven by GenerationPipeline's StateFlow.
+ * - Preview pane shows the AI preview bitmap when the pipeline emits
  *   one; until then the flat 3D render + "preview is untextured"
  *   note (honest, as in the web app).
  * - A box edit (drag end / inspector slider release) cancels
@@ -213,8 +221,9 @@ fun EditorScreen(
     /** Camera pan / zoom / twist from a two-finger gesture (px deltas).
      *  Pan: the scene follows the fingers. Twist rotates the CAMERA
      *  angle, never a box. Pinch zooms by changing camera distance
-     *  (distance / scale, clamped 9–55). Shared by the 3D view's
-     *  handleTouch and the left preview pane's transform gestures. */
+     *  (distance / scale, clamped 9–55). Used ONLY by the 3D view's
+     *  handleTouch — nothing outside the 3D pane may call this with
+     *  gesture deltas (see GESTURE ZONES above). */
     fun applyCameraDelta(panDx: Float, panDy: Float, zoomScale: Float, rotationDeg: Float) {
         val c = sceneHolder.current.camera
         val worldPerPx = c.distance * 0.0016f
@@ -257,9 +266,17 @@ fun EditorScreen(
         )))
     }
 
+    /** Notify the pipeline that the camera moved (button press only —
+     *  gestures notify from handleTouch's ACTION_UP path). */
+    fun notifyCameraChanged() {
+        if (engine.isReady) pipeline.onCameraChanged(sceneHolder.current)
+    }
+
     /** Raw MotionEvent -> GestureHandler policy -> scene/camera edits.
      *  Returns true (consumed) for every event so SceneView's built-in
-     *  detectors never also orbit/pan the camera. */
+     *  detectors never also orbit/pan the camera. This is the ONLY
+     *  gesture handler on the screen — it is attached to the SceneView
+     *  alone, so fingers outside the 3D pane never reach it. */
     fun handleTouch(event: MotionEvent, hitResult: io.github.sceneview.collision.HitResult?): Boolean {
         val cam = sceneHolder.current.camera
         when (event.actionMasked) {
@@ -381,6 +398,73 @@ fun EditorScreen(
         return true
     }
 
+    // The 3D editor content (SceneView + Inspector), used in both
+    // layouts — only its size / scrolling differs.
+    @Composable
+    fun EditorContent(sceneViewModifier: Modifier, inspectorScrollable: Boolean) {
+        SceneView(
+            modifier = sceneViewModifier,
+            engine = filamentEngine,
+            materialLoader = materialLoader,
+            cameraNode = cameraNode,
+            cameraManipulator = null,
+            autoCenterContent = false,
+            autoFitContent = false,
+            onTouchEvent = { e, hit -> handleTouch(e, hit) },
+            onFrame = {
+                // Drive the shared camera every frame: position +
+                // lookAt + 44° FOV. onFrame runs after the view is
+                // attached, so setProjection actually applies.
+                // Read through the synchronous holder so the camera
+                // follows touch edits immediately, not on the next
+                // recomposition.
+                val cam = sceneHolder.current.camera
+                val eye = SceneCamera.eyePosition(cam)
+                cameraNode.position = Position(eye.x, eye.y, eye.z)
+                cameraNode.lookAt(
+                    Position(cam.target.x, cam.target.y, cam.target.z),
+                    smooth = false,
+                )
+                cameraNode.setProjection(cam.fovDeg.toDouble())
+            },
+        ) {
+            visible.forEach { obj ->
+                key(obj.id) {
+                    CubeNode(
+                        size = Size(obj.size.x, obj.size.y, obj.size.z),
+                        position = Position(obj.position.x, obj.position.y, obj.position.z),
+                        // SceneView Rotation is Euler degrees:
+                        // x = pitch, y = yaw, z = roll.
+                        rotation = Rotation(
+                            obj.rotation.pitch,
+                            obj.rotation.yaw,
+                            obj.rotation.roll,
+                        ),
+                        materialInstance = if (obj.id == selectedId) {
+                            selectedMaterial
+                        } else {
+                            materials[obj.kind]
+                        },
+                        // Node.name carries the object id so the
+                        // hit-test maps a tap back to the box.
+                        apply = { name = obj.id },
+                    )
+                }
+            }
+        }
+        Inspector(
+            selected = selected,
+            scene = scene,
+            onSceneChange = { newScene -> applyScene(newScene) },
+            // A slider release is a scene edit: cancel refining,
+            // restart at rough (only once per release, not per tick).
+            onEditFinished = {
+                if (engine.isReady) pipeline.onSceneChanged(sceneHolder.current)
+            },
+            scrollable = inspectorScrollable,
+        )
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
         // Status bar — honest about what works.
         Text(
@@ -400,220 +484,289 @@ fun EditorScreen(
             },
             modifier = Modifier.fillMaxWidth().padding(8.dp),
         )
-        Row(modifier = Modifier.weight(1f)) {
-            // LEFT: preview pane (flat text preview until generation lands)
-            Column(modifier = Modifier.weight(0.42f).padding(8.dp)) {
-                // The preview text block is itself touchable: drag pans,
-                // pinch zooms, twist rotates the SAME shared camera as the
-                // 3D view — for fingers that land on the left instead of
-                // the 3D view (pinching here did nothing before).
-                Box(
+        BoxWithConstraints(modifier = Modifier.weight(1f)) {
+            val narrow = maxWidth < 600.dp
+            if (narrow) {
+                // PHONE PORTRAIT: stack vertically, whole screen
+                // scrolls. Preview on top, 3D editor next (fixed
+                // 320dp — a usable pane, not a strip), inspector and
+                // boxes list below. No gesture handler anywhere
+                // outside the 3D pane, so dragging here scrolls the
+                // page instead of moving the camera.
+                Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .pointerInput(Unit) {
-                            // detectTransformGestures has NO onGestureEnd
-                            // parameter in Compose 1.7 (BOM 2024.09.00) —
-                            // passing one was run #8's only compile error.
-                            // But the function itself returns when the
-                            // gesture ends (all fingers lift), so notify
-                            // the pipeline ONCE after each return — same
-                            // effect, no extra API needed. A tap does not
-                            // re-generate; a real move restarts at rough
-                            // with the new viewpoint. (Run #9 tried an
-                            // explicit awaitEachGesture loop instead, but
-                            // awaitEachGesture / awaitFirstDown live in
-                            // androidx.compose.foundation.gestures, not in
-                            // androidx.compose.ui.input.pointer, so those
-                            // imports did not resolve at all.)
-                            while (true) {
-                                var moved = false
-                                detectTransformGestures { _, pan, zoom, rotation ->
-                                    if (pan != Offset.Zero || zoom != 1f || rotation != 0f) {
-                                        moved = true
-                                        applyCameraDelta(pan.x, pan.y, zoom, rotation)
-                                    }
-                                }
-                                if (moved && engine.isReady) {
-                                    pipeline.onCameraChanged(sceneHolder.current)
-                                }
-                            }
-                        },
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(8.dp),
                 ) {
-                    Column {
-                        Text("Preview — ${scene.name} (camera synced with editor)")
-                        Text("Zoom: $zoom — visible boxes: ${visible.size}")
-                        Text(
-                            "Camera: az ${"%.0f".format(scene.camera.azimuthDeg)}° " +
-                                "el ${"%.0f".format(scene.camera.elevationDeg)}° " +
-                                "dist ${"%.0f".format(scene.camera.distance)} — FOV ${"%.0f".format(scene.camera.fovDeg)}°",
-                        )
-                        if (pipelineState.preview != null) {
-                            Image(
-                                bitmap = pipelineState.preview!!.asImageBitmap(),
-                                contentDescription = "AI-painted preview",
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .aspectRatio(1f)
-                                    .padding(top = 4.dp),
-                            )
-                            Text(
-                                "AI preview — ${pipelineState.stage} · ${pipelineState.stageLabel}" +
-                                    if (pipelineState.totalSteps > 0) {
-                                        " · step ${pipelineState.step}/${pipelineState.totalSteps}"
-                                    } else {
-                                        ""
-                                    },
-                            )
-                        } else {
-                            Text("Sun: ${"%.0f".format(scene.camera.sunAzimuthDeg)}° — preview is untextured until AI generation lands")
-                        }
-                        Text("Drag here: pan · pinch: zoom · twist: rotate camera")
-                    }
-                }
-                // Generation controls: rough first, detail on demand.
-                // Moving a box restarts at rough automatically.
-                Row(modifier = Modifier.padding(top = 8.dp)) {
-                    Button(
-                        onClick = { pipeline.generate(sceneHolder.current) },
-                        enabled = modelsPresent && engine.isReady && !pipeline.isGenerating,
-                    ) { Text("Generate") }
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Button(
-                        onClick = { pipeline.stopRefining() },
-                        enabled = pipeline.isGenerating,
-                    ) { Text("Stop") }
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Button(
-                        onClick = { pipeline.requestFullDetail(sceneHolder.current) },
-                        enabled = modelsPresent && engine.isReady && !pipeline.isGenerating,
-                    ) { Text("Full detail") }
-                }
-                if (pipelineState.stage == com.chao.scenbox.ai.GenerationStage.ERROR) {
+                    PreviewPane(
+                        scene = scene,
+                        zoom = zoom,
+                        visibleCount = visible.size,
+                        pipelineState = pipelineState,
+                        modelsPresent = modelsPresent,
+                        engine = engine,
+                        pipeline = pipeline,
+                        currentScene = { sceneHolder.current },
+                        onZoomChange = { zoom = it },
+                        zoomCamera = ::zoomCamera,
+                        panTargetBy = ::panTargetBy,
+                        onCameraChanged = ::notifyCameraChanged,
+                    )
                     Text(
-                        "Generation failed: ${pipelineState.error ?: "unknown error"}",
-                        modifier = Modifier.padding(top = 4.dp),
+                        "3D editor — drag a box to move it · drag empty space to orbit · 2 fingers: pan + twist + pinch zoom",
+                        modifier = Modifier.padding(top = 12.dp, bottom = 4.dp),
+                    )
+                    EditorContent(
+                        sceneViewModifier = Modifier
+                            .fillMaxWidth()
+                            .height(320.dp),
+                        inspectorScrollable = false,
+                    )
+                    BoxesList(
+                        visible = visible,
+                        selectedId = selectedId,
+                        onSelect = { selectedId = it },
+                        scrollable = false,
                     )
                 }
-                Row(modifier = Modifier.padding(top = 8.dp)) {
-                    Button(onClick = { zoom = DetailLevel.FAR }) { Text("Far") }
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Button(onClick = { zoom = DetailLevel.MID }) { Text("Mid") }
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Button(onClick = { zoom = DetailLevel.CLOSE }) { Text("Close") }
-                }
-                // On-screen camera fallback: Zoom in/out and Pan buttons,
-                // so zoom/pan work even if a pinch/pan gesture is ever
-                // swallowed again.
-                Row(modifier = Modifier.padding(top = 8.dp)) {
-                    Button(onClick = {
-                        zoomCamera(0.8f)
-                        if (engine.isReady) pipeline.onCameraChanged(sceneHolder.current)
-                    }) { Text("Zoom in") }
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Button(onClick = {
-                        zoomCamera(1.25f)
-                        if (engine.isReady) pipeline.onCameraChanged(sceneHolder.current)
-                    }) { Text("Zoom out") }
-                }
-                Row(modifier = Modifier.padding(top = 4.dp)) {
-                    Button(onClick = {
-                        panTargetBy(2f, 0f)
-                        if (engine.isReady) pipeline.onCameraChanged(sceneHolder.current)
-                    }) { Text("←") }
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Button(onClick = {
-                        panTargetBy(-2f, 0f)
-                        if (engine.isReady) pipeline.onCameraChanged(sceneHolder.current)
-                    }) { Text("→") }
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Button(onClick = {
-                        panTargetBy(0f, -2f)
-                        if (engine.isReady) pipeline.onCameraChanged(sceneHolder.current)
-                    }) { Text("↑") }
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Button(onClick = {
-                        panTargetBy(0f, 2f)
-                        if (engine.isReady) pipeline.onCameraChanged(sceneHolder.current)
-                    }) { Text("↓") }
-                }
-                Text("Boxes (tap to select):", modifier = Modifier.padding(top = 8.dp))
-                LazyColumn(modifier = Modifier.weight(1f)) {
-                    items(visible, key = { it.id }) { obj ->
-                        Text(
-                            text = (if (obj.id == selectedId) "▸ " else "") +
-                                "${obj.name} (${obj.kind.name.lowercase()})",
-                            modifier = Modifier
+            } else {
+                // PAD LANDSCAPE: the original side-by-side split.
+                Row(modifier = Modifier.fillMaxSize()) {
+                    // LEFT: preview pane — plain text / buttons / list.
+                    // NO touch handler here: a vertical drag on the
+                    // left scrolls the boxes list, it does not pan
+                    // the camera (that was the phone bug).
+                    Column(modifier = Modifier.weight(0.42f).padding(8.dp)) {
+                        PreviewPane(
+                            scene = scene,
+                            zoom = zoom,
+                            visibleCount = visible.size,
+                            pipelineState = pipelineState,
+                            modelsPresent = modelsPresent,
+                            engine = engine,
+                            pipeline = pipeline,
+                            currentScene = { sceneHolder.current },
+                            onZoomChange = { zoom = it },
+                            zoomCamera = ::zoomCamera,
+                            panTargetBy = ::panTargetBy,
+                            onCameraChanged = ::notifyCameraChanged,
+                        )
+                        BoxesList(
+                            visible = visible,
+                            selectedId = selectedId,
+                            onSelect = { selectedId = it },
+                            scrollable = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    // RIGHT: 3D box editor + inspector. The ONLY
+                    // gesture zone on the screen.
+                    Column(modifier = Modifier.weight(0.58f).padding(8.dp)) {
+                        EditorContent(
+                            sceneViewModifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { selectedId = obj.id }
-                                .padding(vertical = 4.dp),
+                                .weight(1f),
+                            inspectorScrollable = true,
                         )
                     }
                 }
             }
+        }
+    }
+}
 
-            // RIGHT: 3D box editor + inspector
-            Column(modifier = Modifier.weight(0.58f).padding(8.dp)) {
-                SceneView(
+/**
+ * Preview pane: status text, AI preview bitmap when there is one,
+ * generation controls, Far / Mid / Close, and the labelled Zoom in /
+ * out and Pan buttons.
+ *
+ * Plain UI only — NO pointerInput / gesture handler here. Dragging on
+ * this pane scrolls the page / list; it must never pan or zoom the
+ * camera. Camera control from outside the 3D pane is buttons only.
+ * The buttons are full-width (weight) with real text labels — on a
+ * narrow phone the old squeezed row rendered them as blank purple
+ * pills with no readable label.
+ */
+@Composable
+private fun PreviewPane(
+    scene: Scene,
+    zoom: DetailLevel,
+    visibleCount: Int,
+    pipelineState: GenerationPipeline.PipelineUiState,
+    modelsPresent: Boolean,
+    engine: DiffusionEngine,
+    pipeline: GenerationPipeline,
+    currentScene: () -> Scene,
+    onZoomChange: (DetailLevel) -> Unit,
+    zoomCamera: (Float) -> Unit,
+    panTargetBy: (Float, Float) -> Unit,
+    onCameraChanged: () -> Unit,
+) {
+    Column {
+        Text("Preview — ${scene.name} (camera synced with editor)")
+        Text("Zoom: $zoom — visible boxes: $visibleCount")
+        Text(
+            "Camera: az ${"%.0f".format(scene.camera.azimuthDeg)}° " +
+                "el ${"%.0f".format(scene.camera.elevationDeg)}° " +
+                "dist ${"%.0f".format(scene.camera.distance)} — FOV ${"%.0f".format(scene.camera.fovDeg)}°",
+        )
+        if (pipelineState.preview != null) {
+            Image(
+                bitmap = pipelineState.preview!!.asImageBitmap(),
+                contentDescription = "AI-painted preview",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f)
+                    .padding(top = 4.dp),
+            )
+            Text(
+                "AI preview — ${pipelineState.stage} · ${pipelineState.stageLabel}" +
+                    if (pipelineState.totalSteps > 0) {
+                        " · step ${pipelineState.step}/${pipelineState.totalSteps}"
+                    } else {
+                        ""
+                    },
+            )
+        } else {
+            Text("Sun: ${"%.0f".format(scene.camera.sunAzimuthDeg)}° — preview is untextured until AI generation lands")
+        }
+        // Generation controls: rough first, detail on demand.
+        // Moving a box restarts at rough automatically.
+        Row(modifier = Modifier.padding(top = 8.dp)) {
+            Button(
+                onClick = { pipeline.generate(currentScene()) },
+                enabled = modelsPresent && engine.isReady && !pipeline.isGenerating,
+            ) { Text("Generate") }
+            Spacer(modifier = Modifier.width(4.dp))
+            Button(
+                onClick = { pipeline.stopRefining() },
+                enabled = pipeline.isGenerating,
+            ) { Text("Stop") }
+            Spacer(modifier = Modifier.width(4.dp))
+            Button(
+                onClick = { pipeline.requestFullDetail(currentScene()) },
+                enabled = modelsPresent && engine.isReady && !pipeline.isGenerating,
+            ) { Text("Full detail") }
+        }
+        if (pipelineState.stage == com.chao.scenbox.ai.GenerationStage.ERROR) {
+            Text(
+                "Generation failed: ${pipelineState.error ?: "unknown error"}",
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+        Row(modifier = Modifier.padding(top = 8.dp)) {
+            Button(
+                onClick = { onZoomChange(DetailLevel.FAR) },
+                modifier = Modifier.weight(1f),
+            ) { Text("Far") }
+            Spacer(modifier = Modifier.width(4.dp))
+            Button(
+                onClick = { onZoomChange(DetailLevel.MID) },
+                modifier = Modifier.weight(1f),
+            ) { Text("Mid") }
+            Spacer(modifier = Modifier.width(4.dp))
+            Button(
+                onClick = { onZoomChange(DetailLevel.CLOSE) },
+                modifier = Modifier.weight(1f),
+            ) { Text("Close") }
+        }
+        // On-screen camera fallback: Zoom in/out and Pan buttons,
+        // so zoom/pan work even if a pinch/pan gesture is ever
+        // swallowed again. Labelled with words — never bare arrows
+        // or blank pills.
+        Row(modifier = Modifier.padding(top = 8.dp)) {
+            Button(
+                onClick = {
+                    zoomCamera(0.8f)
+                    onCameraChanged()
+                },
+                modifier = Modifier.weight(1f),
+            ) { Text("Zoom in") }
+            Spacer(modifier = Modifier.width(4.dp))
+            Button(
+                onClick = {
+                    zoomCamera(1.25f)
+                    onCameraChanged()
+                },
+                modifier = Modifier.weight(1f),
+            ) { Text("Zoom out") }
+        }
+        Text("Pan:", modifier = Modifier.padding(top = 8.dp))
+        Row(modifier = Modifier.padding(top = 4.dp)) {
+            Button(
+                onClick = {
+                    panTargetBy(2f, 0f)
+                    onCameraChanged()
+                },
+                modifier = Modifier.weight(1f),
+            ) { Text("Left") }
+            Spacer(modifier = Modifier.width(4.dp))
+            Button(
+                onClick = {
+                    panTargetBy(-2f, 0f)
+                    onCameraChanged()
+                },
+                modifier = Modifier.weight(1f),
+            ) { Text("Right") }
+            Spacer(modifier = Modifier.width(4.dp))
+            Button(
+                onClick = {
+                    panTargetBy(0f, -2f)
+                    onCameraChanged()
+                },
+                modifier = Modifier.weight(1f),
+            ) { Text("Up") }
+            Spacer(modifier = Modifier.width(4.dp))
+            Button(
+                onClick = {
+                    panTargetBy(0f, 2f)
+                    onCameraChanged()
+                },
+                modifier = Modifier.weight(1f),
+            ) { Text("Down") }
+        }
+    }
+}
+
+/** Boxes list, tap to select.
+ *  Wide layout: a LazyColumn that scrolls on its own inside the left
+ *  pane. Narrow layout: a plain Column — the whole page scrolls, so
+ *  the list must NOT have its own scroll container or fixed height,
+ *  or its bottom items become unreachable. */
+@Composable
+private fun BoxesList(
+    visible: List<SceneObject>,
+    selectedId: String?,
+    onSelect: (String) -> Unit,
+    scrollable: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Text("Boxes (tap to select):", modifier = Modifier.padding(top = 8.dp))
+    if (scrollable) {
+        LazyColumn(modifier = modifier) {
+            items(visible, key = { it.id }) { obj ->
+                Text(
+                    text = (if (obj.id == selectedId) "▸ " else "") +
+                        "${obj.name} (${obj.kind.name.lowercase()})",
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f),
-                    engine = filamentEngine,
-                    materialLoader = materialLoader,
-                    cameraNode = cameraNode,
-                    cameraManipulator = null,
-                    autoCenterContent = false,
-                    autoFitContent = false,
-                    onTouchEvent = { e, hit -> handleTouch(e, hit) },
-                    onFrame = {
-                        // Drive the shared camera every frame: position +
-                        // lookAt + 44° FOV. onFrame runs after the view is
-                        // attached, so setProjection actually applies.
-                        // Read through the synchronous holder so the camera
-                        // follows touch edits immediately, not on the next
-                        // recomposition.
-                        val cam = sceneHolder.current.camera
-                        val eye = SceneCamera.eyePosition(cam)
-                        cameraNode.position = Position(eye.x, eye.y, eye.z)
-                        cameraNode.lookAt(
-                            Position(cam.target.x, cam.target.y, cam.target.z),
-                            smooth = false,
-                        )
-                        cameraNode.setProjection(cam.fovDeg.toDouble())
-                    },
-                ) {
-                    visible.forEach { obj ->
-                        key(obj.id) {
-                            CubeNode(
-                                size = Size(obj.size.x, obj.size.y, obj.size.z),
-                                position = Position(obj.position.x, obj.position.y, obj.position.z),
-                                // SceneView Rotation is Euler degrees:
-                                // x = pitch, y = yaw, z = roll.
-                                rotation = Rotation(
-                                    obj.rotation.pitch,
-                                    obj.rotation.yaw,
-                                    obj.rotation.roll,
-                                ),
-                                materialInstance = if (obj.id == selectedId) {
-                                    selectedMaterial
-                                } else {
-                                    materials[obj.kind]
-                                },
-                                // Node.name carries the object id so the
-                                // hit-test maps a tap back to the box.
-                                apply = { name = obj.id },
-                            )
-                        }
-                    }
-                }
-                Inspector(
-                    selected = selected,
-                    scene = scene,
-                    onSceneChange = { newScene -> applyScene(newScene) },
-                    // A slider release is a scene edit: cancel refining,
-                    // restart at rough (only once per release, not per tick).
-                    onEditFinished = {
-                        if (engine.isReady) pipeline.onSceneChanged(sceneHolder.current)
-                    },
+                        .clickable { onSelect(obj.id) }
+                        .padding(vertical = 4.dp),
+                )
+            }
+        }
+    } else {
+        Column(modifier = modifier) {
+            visible.forEach { obj ->
+                Text(
+                    text = (if (obj.id == selectedId) "▸ " else "") +
+                        "${obj.name} (${obj.kind.name.lowercase()})",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelect(obj.id) }
+                        .padding(vertical = 4.dp),
                 )
             }
         }
@@ -634,22 +787,33 @@ private fun twoFingerDistance(event: MotionEvent): Float {
 
 /** Inspector: position / size / yaw / pitch / roll sliders for the
  *  selected box, plus the island-group badge. Edits go through
- *  [SceneEdit] so riders follow their island (full rigid transform). */
+ *  [SceneEdit] so riders follow their island (full rigid transform).
+ *
+ *  `scrollable = true` (wide layout): fixed 250dp height with its own
+ *  vertical scroll, as before. `false` (narrow layout): no fixed
+ *  height and no inner scroll — the whole page scrolls instead, so a
+ *  nested scroll container cannot trap the drag. */
 @Composable
 private fun Inspector(
     selected: SceneObject?,
     scene: Scene,
     onSceneChange: (Scene) -> Unit,
     onEditFinished: () -> Unit,
+    scrollable: Boolean = true,
 ) {
-    Column(
-        modifier = Modifier
+    val columnModifier = if (scrollable) {
+        Modifier
             .fillMaxWidth()
             .height(250.dp)
             .verticalScroll(rememberScrollState())
-            .padding(top = 8.dp),
-    ) {
-        Text("1 finger on a box: move · empty space: orbit · 2 fingers: pan + twist camera · pinch: zoom · Left preview: drag pans, pinch zooms · Zoom/Pan buttons on the left")
+            .padding(top = 8.dp)
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp)
+    }
+    Column(modifier = columnModifier) {
+        Text("In the 3D view: 1 finger on a box: move · empty space: orbit · 2 fingers: pan + twist camera · pinch: zoom")
         if (selected == null) {
             Text("Tap a box in 3D or in the list to select it.")
             return
@@ -703,7 +867,10 @@ private fun LabeledSlider(
     onChange: (Float) -> Unit,
 ) {
     Row(modifier = Modifier.fillMaxWidth()) {
-        Text("$label ${"%.1f".format(value)}", modifier = Modifier.width(110.dp))
+        // Narrow label column so the slider itself fits on a phone
+        // width — the old 110dp label pushed the slider track off
+        // the right edge in the narrow right pane.
+        Text("$label ${"%.1f".format(value)}", modifier = Modifier.width(88.dp))
         Slider(
             value = value,
             onValueChange = onChange,
