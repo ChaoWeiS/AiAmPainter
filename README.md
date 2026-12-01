@@ -8,6 +8,30 @@ implemented in code (this step) — NOT tested on device, no model
 files on the Pad yet. Do not claim generation works until a smoke
 test has run on the Pad.**
 
+## MAIN SCREEN (2026-12-01): sketch pad + spoken labels
+
+Chao confirmed the 3D box editor drifted from his idea. The main screen
+is now `ui/SketchScreen.kt`:
+
+- **Right — drawing pad.** Draw a shape, tap **🎤 Name it**, say what it
+  is ("white pillars"). Every stroke since the last name gets that
+  label. Draw lines below, say "stairs". Typing a label also works.
+- **Left — the AI painting**, on the Pad's NPU, offline. Until models
+  are installed it shows the exact line hint + prompt the AI will get.
+- Strokes → 512px white-on-black line hint fed straight to the Canny
+  ControlNet (`sketch/SketchConditioning.kt`). Labels + where they sit
+  (thirds: "at the bottom", "on the left") → the prompt.
+- Voice: Android's on-device `SpeechRecognizer` when available (needs
+  the offline English speech pack), else `PREFER_OFFLINE`
+  (`sketch/VoiceLabeler.kt`).
+- Any edit → rough repaint after a 900 ms pause; Full detail on demand.
+- Honest limit: SD 1.5 has one prompt for the whole image — it does
+  not truly bind "pillars" to those exact strokes; edges + position
+  words steer it. Fine for clear layouts, can mix up many small labels.
+
+The 3D box editor below (`ui/EditorScreen.kt`) is kept in the code but
+not shown. The rest of this README describes it and the shared AI stack.
+
 Native Android port of the **Scene Box Editor** web prototype
 (artifact slug `scene-box-editor`, Three.js) for Chao's **Xiaomi Pad 8
 Pro — Snapdragon 8 Elite, 12 GB RAM**. The web app proved the
