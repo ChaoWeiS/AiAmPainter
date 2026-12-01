@@ -65,17 +65,58 @@ def parse_args():
     return p.parse_args()
 
 
+IMG_EXT = (".jpg", ".jpeg", ".png", ".webp")
+
+
 def find_images(data, workdir):
-    if os.path.isfile(data) and data.lower().endswith(".zip"):
-        dest = os.path.join(workdir, "dataset")
-        if not os.path.isdir(dest):
-            with zipfile.ZipFile(data) as z:
-                z.extractall(dest)
-        data = dest
-    imgs = sorted(glob.glob(os.path.join(data, "**", "*.jpg"), recursive=True)
-                  + glob.glob(os.path.join(data, "**", "*.png"), recursive=True))
+    """Accepts the frames however they arrived: a .zip, a folder, a folder
+    holding the .zip (browsers/Windows sometimes unpack downloads), nested
+    subfolders, any image extension case."""
+    data = os.path.abspath(data)
+    if not os.path.exists(data):
+        raise SystemExit(f"Training frames not found: {data}")
+    dest = os.path.join(os.path.abspath(workdir), "dataset")
+
+    def extract(zpath):
+        target = os.path.join(dest, os.path.splitext(os.path.basename(zpath))[0])
+        if not os.path.isdir(target):
+            print(f"Unzipping {zpath} ...")
+            with zipfile.ZipFile(zpath) as z:
+                z.extractall(target)
+        return target
+
+    roots = []
+    if os.path.isfile(data):
+        if zipfile.is_zipfile(data):
+            roots.append(extract(data))
+        else:
+            raise SystemExit(f"{data} is a file but not a zip.")
+    else:
+        roots.append(data)
+        # A zip sitting inside the folder (e.g. the download was wrapped).
+        for dirpath, _, files in os.walk(data):
+            for f in files:
+                fp = os.path.join(dirpath, f)
+                if f.lower().endswith(".zip") and zipfile.is_zipfile(fp):
+                    roots.append(extract(fp))
+
+    imgs = []
+    for root in roots:
+        for dirpath, _, files in os.walk(root):
+            for f in files:
+                if f.lower().endswith(IMG_EXT):
+                    imgs.append(os.path.join(dirpath, f))
+    imgs = sorted(set(imgs))
     if not imgs:
-        raise SystemExit(f"No images found in {data}")
+        print(f"No images found. What is inside {data}:")
+        for dirpath, dirs, files in os.walk(data):
+            depth = dirpath[len(data):].count(os.sep)
+            if depth > 2:
+                continue
+            print("  " * depth + (os.path.basename(dirpath) or dirpath) + os.sep)
+            for f in files[:10]:
+                print("  " * (depth + 1) + f)
+        raise SystemExit("Send this list to Claude.")
     items = []
     for img in imgs:
         txt = os.path.splitext(img)[0] + ".txt"
