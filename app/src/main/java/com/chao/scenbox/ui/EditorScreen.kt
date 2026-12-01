@@ -1,6 +1,9 @@
 package com.chao.scenbox.ui
 
+import android.net.Uri
 import android.view.MotionEvent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -32,9 +35,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.chao.scenbox.ai.DiffusionEngine
 import com.chao.scenbox.ai.GenerationPipeline
+import com.chao.scenbox.ai.ModelImporter
+import com.chao.scenbox.ai.ModelManager
+import com.chao.scenbox.ai.QnnDiffusionEngine
 import com.chao.scenbox.scene.DetailLevel
 import com.chao.scenbox.scene.Euler
 import com.chao.scenbox.scene.Grouping
@@ -50,6 +57,9 @@ import io.github.sceneview.math.Size
 import io.github.sceneview.rememberCameraNode
 import io.github.sceneview.rememberEngine
 import io.github.sceneview.rememberMaterialLoader
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.sqrt
@@ -169,12 +179,66 @@ fun EditorScreen(
     // The engine loads (when models are present) in the LaunchedEffect
     // below — load() suspends and does its IO off the main thread.
     val pipelineScope = rememberCoroutineScope()
-    val pipeline = remember(engine) { GenerationPipeline(engine, pipelineScope) }
+    // The engine can CHANGE after launch: MainActivity passes a stub
+    // when no models are installed, and a successful in-app import
+    // (below) swaps it for the real QNN engine. Everything in this
+    // screen reads activeEngine, never the original `engine` param.
+    var activeEngine by remember { mutableStateOf(engine) }
+    var modelsPresentState by remember { mutableStateOf(modelsPresent) }
+    val pipeline = remember(activeEngine) { GenerationPipeline(activeEngine, pipelineScope) }
     val pipelineState by pipeline.state.collectAsState()
 
-    LaunchedEffect(modelsPresent) {
-        if (modelsPresent && !engine.isReady) {
-            engine.load()
+    LaunchedEffect(modelsPresentState, activeEngine) {
+        if (modelsPresentState && !activeEngine.isReady) {
+            activeEngine.load()
+        }
+    }
+
+    // --- In-app model import (2026-12-01) ---
+    // The Files app will not show Android/data, so Chao cannot move
+    // the unzipped model folders there by hand. This button opens the
+    // system folder picker (SAF) instead; ModelImporter copies the
+    // picked folder into the app's files/models/<bundle>/ dir.
+    // Tap once per bundle: pick stable_diffusion_v1_5, then tap again
+    // and pick controlnet_canny. Picking a parent folder containing
+    // both also works and imports both in one go.
+    val context = LocalContext.current
+    var importing by remember { mutableStateOf(false) }
+    var importStatus by remember { mutableStateOf<String?>(null) }
+    val pickLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri: Uri? ->
+        if (uri == null) {
+            importStatus = "Import cancelled — tap Import models to try again."
+            return@rememberLauncherForActivityResult
+        }
+        importing = true
+        importStatus = "Importing… copying files — the big .bin files take a while, leave the app open."
+        pipelineScope.launch {
+            try {
+                val results = withContext(Dispatchers.IO) {
+                    ModelImporter.importTree(context, uri)
+                }
+                val totalFiles = results.sumOf { it.filesCopied }
+                val totalMb = results.sumOf { it.bytesCopied } / 1_048_576
+                val allOk = ModelManager.allPresent(context)
+                val imported = results.joinToString { "${it.bundleId} (${it.filesCopied} files)" }
+                importStatus = if (allOk) {
+                    "Imported $imported ($totalMb MB). All models present — Generate is ready."
+                } else {
+                    "Imported $imported ($totalMb MB). ${ModelImporter.missingSummary(context)} Tap Import models again and pick the other folder."
+                }
+                if (allOk) {
+                    modelsPresentState = true
+                    if (activeEngine !is QnnDiffusionEngine) {
+                        activeEngine = QnnDiffusionEngine(context.applicationContext)
+                    }
+                }
+            } catch (e: Exception) {
+                importStatus = "Import failed: ${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                importing = false
+            }
         }
     }
 
@@ -281,7 +345,7 @@ fun EditorScreen(
     /** Notify the pipeline that the camera moved (button press only —
      *  gestures notify from handleTouch's ACTION_UP path). */
     fun notifyCameraChanged() {
-        if (engine.isReady) pipeline.onCameraChanged(sceneHolder.current)
+        if (activeEngine.isReady) pipeline.onCameraChanged(sceneHolder.current)
     }
 
     /** Raw MotionEvent -> GestureHandler policy -> scene/camera edits.
@@ -398,7 +462,7 @@ fun EditorScreen(
                 // something (a tap selects, it does not re-generate):
                 // a box drag restarts at rough, a camera move restarts
                 // rough too (new viewpoint -> new hint image).
-                if (moved && engine.isReady) {
+                if (moved && activeEngine.isReady) {
                     if (wasBoxDrag) {
                         pipeline.onSceneChanged(sceneHolder.current)
                     } else if (wasCameraGesture || wasOrbit) {
@@ -471,7 +535,7 @@ fun EditorScreen(
             // A slider release is a scene edit: cancel refining,
             // restart at rough (only once per release, not per tick).
             onEditFinished = {
-                if (engine.isReady) pipeline.onSceneChanged(sceneHolder.current)
+                if (activeEngine.isReady) pipeline.onSceneChanged(sceneHolder.current)
             },
             scrollable = inspectorScrollable,
         )
@@ -480,12 +544,12 @@ fun EditorScreen(
     Column(modifier = Modifier.fillMaxSize()) {
         // Status bar — honest about what works.
         Text(
-            text = if (!modelsPresent) {
+            text = if (!modelsPresentState) {
                 "AI models not installed — editor works, generation disabled. See README > Models."
-            } else if (!engine.isReady) {
-                "Models found — ${engine.statusMessage}"
+            } else if (!activeEngine.isReady) {
+                "Models found — ${activeEngine.statusMessage}"
             } else if (pipelineState.stage == com.chao.scenbox.ai.GenerationStage.ERROR) {
-                "Generation failed: ${pipelineState.error ?: engine.statusMessage}"
+                "Generation failed: ${pipelineState.error ?: activeEngine.statusMessage}"
             } else {
                 "NPU ready — ${pipelineState.stage} ${pipelineState.stageLabel}" +
                     if (pipelineState.totalSteps > 0) {
@@ -521,14 +585,17 @@ fun EditorScreen(
                         zoom = zoom,
                         visibleCount = visible.size,
                         pipelineState = pipelineState,
-                        modelsPresent = modelsPresent,
-                        engine = engine,
+                        modelsPresent = modelsPresentState,
+                        engine = activeEngine,
                         pipeline = pipeline,
                         currentScene = { sceneHolder.current },
                         onZoomChange = { zoom = it },
                         zoomCamera = ::zoomCamera,
                         panTargetBy = ::panTargetBy,
                         onCameraChanged = ::notifyCameraChanged,
+                        importStatus = importStatus,
+                        importing = importing,
+                        onImportModels = { pickLauncher.launch(null) },
                     )
                     Text(
                         "3D editor — drag a box to move it · drag empty space to orbit · 2 fingers: pan + twist + pinch zoom",
@@ -572,14 +639,17 @@ fun EditorScreen(
                             zoom = zoom,
                             visibleCount = visible.size,
                             pipelineState = pipelineState,
-                            modelsPresent = modelsPresent,
-                            engine = engine,
+                            modelsPresent = modelsPresentState,
+                            engine = activeEngine,
                             pipeline = pipeline,
                             currentScene = { sceneHolder.current },
                             onZoomChange = { zoom = it },
                             zoomCamera = ::zoomCamera,
                             panTargetBy = ::panTargetBy,
                             onCameraChanged = ::notifyCameraChanged,
+                            importStatus = importStatus,
+                            importing = importing,
+                            onImportModels = { pickLauncher.launch(null) },
                         )
                         BoxesList(
                             visible = visible,
@@ -631,6 +701,9 @@ private fun PreviewPane(
     zoomCamera: (Float) -> Unit,
     panTargetBy: (Float, Float) -> Unit,
     onCameraChanged: () -> Unit,
+    importStatus: String? = null,
+    importing: Boolean = false,
+    onImportModels: () -> Unit = {},
 ) {
     Column {
         Text("Preview — ${scene.name} (camera synced with editor)")
@@ -662,6 +735,10 @@ private fun PreviewPane(
         }
         // Generation controls: rough first, detail on demand.
         // Moving a box restarts at rough automatically.
+        // "Import models" is shown while models are missing: it opens
+        // the system folder picker so Chao can pick the unzipped
+        // model folder(s) from Downloads — the Files app will not
+        // show Android/data, so the app copies them itself.
         Row(modifier = Modifier.padding(top = 8.dp)) {
             Button(
                 onClick = { pipeline.generate(currentScene()) },
@@ -677,6 +754,23 @@ private fun PreviewPane(
                 onClick = { pipeline.requestFullDetail(currentScene()) },
                 enabled = modelsPresent && engine.isReady && !pipeline.isGenerating,
             ) { Text("Full detail") }
+        }
+        if (!modelsPresent) {
+            Row(modifier = Modifier.padding(top = 8.dp)) {
+                Button(
+                    onClick = onImportModels,
+                    enabled = !importing,
+                ) { Text(if (importing) "Importing…" else "Import models") }
+            }
+            Text(
+                "Pick the unzipped stable_diffusion_v1_5 folder in Downloads, " +
+                    "then tap Import models again and pick controlnet_canny. " +
+                    "Or pick a folder containing both.",
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+        if (importStatus != null) {
+            Text(importStatus!!, modifier = Modifier.padding(top = 4.dp))
         }
         if (pipelineState.stage == com.chao.scenbox.ai.GenerationStage.ERROR) {
             Text(

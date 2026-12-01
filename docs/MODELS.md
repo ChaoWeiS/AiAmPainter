@@ -131,6 +131,16 @@ Push the whole unzipped dirs (`.onnx` + `.bin` + `metadata.json` +
 `vocab.json`/`merges.txt` in the SD dir) — about **2.4 GiB** on the
 Pad, so free ~3 GB first. Do NOT push the `.zip` files.
 
+**In-app import (no adb, no Files navigation into Android/data):**
+the app has an "Import models" button (next to Generate, shown
+while models are missing). Tap it, pick the unzipped
+`stable_diffusion_v1_5` folder in Downloads in the system folder
+picker, then tap it again and pick `controlnet_canny` — or pick a
+parent folder containing both. The app copies the folder(s) into
+`files/models/<bundle>/` itself, re-checks with ModelManager, and
+enables Generate when both bundles are complete. Leave the app open
+during the copy (the .bin files are ~840 MB each).
+
 The app's `ModelManager` checks that directory at launch and reports
 exactly which files are missing (it resolves the real subdir layout,
 e.g. `text_encoder_onnx/text_encoder.onnx`, and requires each `.bin`
