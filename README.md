@@ -42,7 +42,8 @@ app/
     GestureHandler.kt        gesture state machine (see below)
   ai/
     DiffusionEngine.kt       generation contract + rough→refining→detailed stages
-    QnnDiffusionEngine.kt    QNN implementation (ORT QNN EP 1.29.0 + QNN 2.51.0,
+    QnnDiffusionEngine.kt    QNN implementation (ORT core 1.30.0 + QNN
+                             plugin EP 2.7.0 + QNN runtime 2.51.0,
                              sessions, CLIP BPE, w8a16, DPM-Solver++ 2M) — NOT
                              tested on device yet
     ClipTokenizer.kt         CLIP BPE tokenizer (vocab.json + merges.txt, fallback)
@@ -99,8 +100,8 @@ grouping: children ride the island on move/lift/yaw/**pitch/roll**.
 
 ### AI: how NPU inference works (implemented, NOT tested on device)
 
-Stack: **ONNX Runtime Android QNN EP 1.29.0 + Qualcomm QNN runtime
-2.51.0**, running Qualcomm AI Hub `precompiled_qnn_onnx` (w8a16)
+Stack: **ONNX Runtime Android core 1.30.0 + QNN plugin EP 2.7.0 +
+Qualcomm QNN runtime 2.51.0**, running Qualcomm AI Hub `precompiled_qnn_onnx` (w8a16)
 bundles at 512×512 — **Stable Diffusion 1.5 + ControlNet Canny**,
 v0.67.0, `qualcomm-snapdragon-8-elite-for-galaxy` build (see
 `docs/MODELS.md` — the plain "8 Elite" name was renamed in
@@ -161,9 +162,10 @@ image, not a copy. Verify placements against the preview on first run.
    (separate step); patch script + exact file list come from it.
 3. **On-device smoke test** — the first real generation run:
    install the new APK, sideload models, tap Generate, watch the
-   stage badge go ROUGH → REFINING → DETAILED. If session creation
-   fails with an EPContext version mismatch, bump ORT to 1.30.0
-   (see `docs/MODELS.md` §0) — do not bump blindly before this test.
+   stage badge go ROUGH → REFINING → DETAILED. Run #13 failed
+   session creation with an EPContext mismatch on the old monolithic
+   ORT 1.29 QNN build; the fix is the QNN plugin EP 2.7.0 (see
+   `docs/MODELS.md` §0) — this build is the first test of it.
 4. **On-device timing run** — the first real measurement; decides
    the rough-pass checkpoint question (Turbo/LCM vs SD 1.5 step-4
    decode) and whether 512×512 is fast enough.
