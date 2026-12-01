@@ -69,6 +69,18 @@ import kotlin.math.sqrt
  * height), inspector and boxes list below — and the WHOLE screen
  * scrolls vertically, so nothing is cut off at the bottom.
  *
+ * A landscape phone is WIDE but SHORT (height ~360dp): width alone
+ * would pick the side-by-side layout, and then the left pane's
+ * content (preview + Generate + Far/Mid/Close + Zoom + Pan + boxes
+ * list) is taller than the screen, with the Pan buttons and the list
+ * below the fold and unreachable — the right inspector scrolls on
+ * its own, but the page does not. So the layout is decided on width
+ * OR height: stack vertically when width < 600dp OR height < 550dp.
+ * And in the wide layout the LEFT pane now scrolls on its own too
+ * (its boxes list is a plain Column inside that scroll, NOT a nested
+ * LazyColumn — a LazyColumn inside a scrolling Column gets no
+ * bounded height and its items become unreachable).
+ *
  * GESTURE ZONES — this is deliberate, do not re-add a handler outside
  * the 3D pane:
  * - ONLY the 3D SceneView pane captures gestures: 1-finger box-move /
@@ -485,7 +497,12 @@ fun EditorScreen(
             modifier = Modifier.fillMaxWidth().padding(8.dp),
         )
         BoxWithConstraints(modifier = Modifier.weight(1f)) {
-            val narrow = maxWidth < 600.dp
+            // Stack vertically when the screen is narrow OR short:
+            // a landscape phone is wide (> 600dp) but only ~360dp
+            // tall, and the side-by-side layout cannot fit its left
+            // pane in that height. The Pad (landscape, tall) stays
+            // side-by-side.
+            val narrow = maxWidth < 600.dp || maxHeight < 550.dp
             if (narrow) {
                 // PHONE PORTRAIT: stack vertically, whole screen
                 // scrolls. Preview on top, 3D editor next (fixed
@@ -536,8 +553,20 @@ fun EditorScreen(
                     // LEFT: preview pane — plain text / buttons / list.
                     // NO touch handler here: a vertical drag on the
                     // left scrolls the boxes list, it does not pan
-                    // the camera (that was the phone bug).
-                    Column(modifier = Modifier.weight(0.42f).padding(8.dp)) {
+                    // the camera (that was the phone bug). The left
+                    // pane scrolls on its OWN (verticalScroll), so
+                    // on a short screen the Pan buttons and the boxes
+                    // list below them are reachable by scrolling the
+                    // left pane — the whole page cannot scroll here
+                    // because the right pane's 3D view needs a fixed
+                    // height. The boxes list is a plain Column inside
+                    // that scroll, not a nested LazyColumn.
+                    Column(
+                        modifier = Modifier
+                            .weight(0.42f)
+                            .verticalScroll(rememberScrollState())
+                            .padding(8.dp),
+                    ) {
                         PreviewPane(
                             scene = scene,
                             zoom = zoom,
@@ -556,8 +585,7 @@ fun EditorScreen(
                             visible = visible,
                             selectedId = selectedId,
                             onSelect = { selectedId = it },
-                            scrollable = true,
-                            modifier = Modifier.weight(1f),
+                            scrollable = false,
                         )
                     }
 
@@ -731,10 +759,13 @@ private fun PreviewPane(
 }
 
 /** Boxes list, tap to select.
- *  Wide layout: a LazyColumn that scrolls on its own inside the left
- *  pane. Narrow layout: a plain Column — the whole page scrolls, so
- *  the list must NOT have its own scroll container or fixed height,
- *  or its bottom items become unreachable. */
+ *  `scrollable = true` is kept only for a LazyColumn used on its own
+ *  inside a fixed-height pane. Both layouts now use `false`: a plain
+ *  Column inside a scrolling parent (the whole page in the narrow
+ *  layout, the left pane's own verticalScroll in the wide layout) —
+ *  a LazyColumn inside a scrolling Column gets no bounded height, so
+ *  its bottom items become unreachable, which was the landscape-phone
+ *  bug (Pan buttons + list below the fold, page not scrolling). */
 @Composable
 private fun BoxesList(
     visible: List<SceneObject>,
