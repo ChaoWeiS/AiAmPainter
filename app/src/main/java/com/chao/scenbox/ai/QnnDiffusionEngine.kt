@@ -1,10 +1,9 @@
 package com.chao.scenbox.ai
 
-import ai.ort.OnnxTensor
-import ai.ort.OnnxValue
-import ai.ort.OrtEnvironment
-import ai.ort.OrtSession
-import ai.ort.SessionOptions
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OnnxValue
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -21,6 +20,8 @@ import org.json.JSONObject
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.nio.IntBuffer
 
 /**
  * ONNX Runtime QNN execution-provider implementation of [DiffusionEngine]
@@ -373,7 +374,9 @@ class QnnDiffusionEngine(
             val cnOutputs = controlSession.run(cnInputs)
             for ((key, s) in controlSpec) {
                 if (!key.startsWith("out:")) continue
-                val value = cnOutputs[s.graphName] ?: continue
+                // Result.get(String) returns Optional<OnnxValue>, not
+                // OnnxValue — unwrap it (get(int) is the direct one).
+                val value = cnOutputs[s.graphName].orElse(null) ?: continue
                 residuals[s.name] = readTensor(s, value)
             }
             cnInputs.values.forEach { it.close() }
@@ -463,32 +466,42 @@ class QnnDiffusionEngine(
             }
             OnnxTensor.createTensor(env, shorts, spec.shape)
         } else {
-            OnnxTensor.createTensor(env, data, spec.shape)
+            // ORT 1.29 has no createTensor(env, FloatArray, shape):
+            // the Buffer overloads are the only ones taking a shape,
+            // so wrap the array in a FloatBuffer.
+            OnnxTensor.createTensor(env, FloatBuffer.wrap(data), spec.shape)
         }
     }
 
     private fun makeTensor(spec: TensorSpec, data: IntArray): OnnxTensor {
         val env = ortEnv ?: throw IllegalStateException("ORT environment not initialized")
-        return OnnxTensor.createTensor(env, data, spec.shape)
+        return OnnxTensor.createTensor(env, IntBuffer.wrap(data), spec.shape)
     }
 
     private fun readTensor(spec: TensorSpec, value: OnnxValue?): FloatArray {
         requireNotNull(value) { "Missing output tensor for ${spec.name}" }
         val tensor = value as OnnxTensor
+        // getValue() returns a multidimensional array, NOT a flat
+        // ShortArray/FloatArray — use the flat Buffer getters instead.
         return if (spec.isU16) {
-            val shorts = tensor.value as ShortArray
+            val buf = tensor.shortBuffer
+                ?: throw IllegalStateException("Output ${spec.name} has no short buffer")
             val scale = spec.scale ?: 1.0f
             val zp = spec.zeroPoint ?: 0
-            FloatArray(shorts.size) { i -> ((shorts[i].toInt() and 0xFFFF) - zp) * scale }
+            FloatArray(buf.remaining()) { i -> ((buf.get(i).toInt() and 0xFFFF) - zp) * scale }
         } else {
-            tensor.value as FloatArray
+            val buf = tensor.floatBuffer
+                ?: throw IllegalStateException("Output ${spec.name} has no float buffer")
+            FloatArray(buf.remaining()) { i -> buf.get(i) }
         }
     }
 
     // --- Sessions / metadata -------------------------------------------------
 
     private fun createSession(env: OrtEnvironment, file: File): OrtSession {
-        val opts = SessionOptions()
+        // SessionOptions is nested: OrtSession.SessionOptions, not a
+        // top-level class (ORT 1.29, ai.onnxruntime package).
+        val opts = OrtSession.SessionOptions()
         opts.setIntraOpNumThreads(4)
         opts.setInterOpNumThreads(1)
         val nativeLibDir = context.applicationInfo.nativeLibraryDir

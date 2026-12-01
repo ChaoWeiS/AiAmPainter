@@ -23,7 +23,7 @@ import java.io.File
  *       controlnet_onnx/controlnet.onnx + controlnet.bin
  *       unet_onnx/unet.onnx + unet.bin   (the ControlNet-wired UNet —
  *         a DIFFERENT graph from the SD UNet: it takes the 13
- *         controlnet_downblock*/midblock inputs. The engine uses
+ *         controlnet_downblockN / midblock inputs. The engine uses
  *         THIS UNet, not the SD one, when ControlNet is present.)
  *
  * Verified against the downloaded Qualcomm AI Hub v0.67.0 bundles
