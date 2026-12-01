@@ -71,3 +71,10 @@ jobs:
                         {a.name: onnx.helper.get_attribute_value(a) for a in n.attribute if a.name != "ep_cache_context" or True} if n.op_type=="EPContext" else "")
               print(" graph inputs:", [(i.name, i.type.tensor_type.elem_type) for i in m.graph.input])
           PY
+      - name: Tensor and graph names inside the context binaries
+        run: |
+          for f in $(find sd cn -name "*.bin" -path "*text_encoder*" -o -name "*.bin" -path "*controlnet_onnx*"); do
+            echo "===== $f"
+            strings -n 5 "$f" | grep -E "^(tokens|input_ids|text_emb|latent|timestep|image_cond|down_block_0|mid_block|output|graph|QNNContext)" | sort | uniq -c | head -30
+            strings -n 5 "$f" | grep -iE "_q$|QNNContext|^text_encoder|^controlnet" | sort | uniq -c | head -20
+          done
