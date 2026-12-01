@@ -3,7 +3,7 @@ Make a style-training set from videos — links you choose, or files you
 drop in — ready for train.bat.
 
   make_dataset.bat https://www.tiktok.com/@someone/video/123 ...
-  make_dataset.bat            (uses links.txt and the videos\ folder)
+  make_dataset.bat            (uses links.txt and the videos folder)
 
 Pipeline (the same steps used by hand for the first Celestial set):
   1. Download each link with yt-dlp (max --max-videos per run).
