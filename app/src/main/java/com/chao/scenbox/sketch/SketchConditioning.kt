@@ -5,20 +5,25 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import com.chao.scenbox.ai.CannyEdgeDetector
 import com.chao.scenbox.ai.ControlNetConditioning
 import com.chao.scenbox.ai.GenerationRequest
 
 /**
  * Sketch -> what the AI gets.
  *
- * 1. HINT (shape): the strokes themselves, drawn as thin white lines on
- *    black at 512x512. That is already what the Canny ControlNet expects
- *    (an edge map), so no Canny pass is run — running Canny on a line
- *    drawing would turn every stroke into a double edge.
+ * 1. HINT (shape): the painting is "squinted" (shrunk to a thumbnail
+ *    and blown back up, like an artist judging the general feel), then
+ *    the boundaries between its colour masses become the ControlNet
+ *    edge map. Thin pen strokes are added as crisp detail lines. So the
+ *    AI follows the broad composition, not every brush wobble.
  *
- * 2. PROMPT (meaning): each label plus WHERE it is on the canvas, e.g.
- *    "white pillars in the center, stone stairs at the bottom". The
- *    position words help the model put each thing on the right strokes.
+ * 2. PROMPT (meaning): each named colour plus WHERE it sits on the
+ *    canvas, e.g. "white pillars in the center, water at the bottom".
+ *
+ * (Once the VAE encoder is compiled for the NPU, the painting's actual
+ * colours will also seed the image — img2img — so the palette carries
+ * over, not only the shapes.)
  *
  * Honest limit: Stable Diffusion has one prompt for the whole picture —
  * it does not truly bind "pillars" to those exact strokes. The edges pin
@@ -35,31 +40,95 @@ object SketchConditioning {
     val NEGATIVE_PROMPT = "line art, pencil sketch, hatching, ink drawing, monochrome, flat, " +
         "blurry, lowres, text, watermark, deformed, ugly"
 
-    fun renderHint(sketch: Sketch): Bitmap {
-        val bitmap = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+    /** Canvas "paper" colour — what unpainted areas are. */
+    const val PAPER: Int = 0xFFF2F0EA.toInt()
+
+    /** Strokes thinner than this (canvas fraction) are pen detail lines. */
+    private const val PEN_MAX_WIDTH = 0.012f
+
+    /** How small the AI "squints" at the painting (px) before reading shapes. */
+    private const val SQUINT_PX = 64
+
+    /** The colour painting itself, [size] x [size]. */
+    fun renderPainting(sketch: Sketch, size: Int = SIZE): Bitmap {
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
-        canvas.drawColor(Color.BLACK)
+        canvas.drawColor(PAPER)
         val paint = Paint().apply {
-            color = Color.WHITE
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
             isAntiAlias = true
         }
         for (stroke in sketch.strokes) {
-            // Brush size shows in the hint too, but kept edge-like: a big
-            // brush is a bolder line, not a filled blob.
-            val px = (stroke.width * SIZE * 0.6f).coerceIn(1.5f, 8f)
+            paint.color = stroke.color
+            val px = (stroke.width * size).coerceAtLeast(1f)
             paint.strokeWidth = px
             val pts = stroke.points
             if (pts.size == 1) {
-                // A tap: a dot still marks something.
                 paint.style = Paint.Style.FILL
-                canvas.drawCircle(pts[0].x * SIZE, pts[0].y * SIZE, px, paint)
+                canvas.drawCircle(pts[0].x * size, pts[0].y * size, px / 2f, paint)
                 paint.style = Paint.Style.STROKE
                 continue
             }
             val path = Path()
+            path.moveTo(pts[0].x * size, pts[0].y * size)
+            for (i in 1 until pts.size) path.lineTo(pts[i].x * size, pts[i].y * size)
+            canvas.drawPath(path, paint)
+        }
+        return bitmap
+    }
+
+    /**
+     * The artist's squint: shrink the painting to a thumbnail and blow it
+     * back up. Small wobbles and brush texture disappear; the big masses
+     * and where they meet remain — the "general feel" the AI should read.
+     */
+    fun renderSquint(sketch: Sketch): Bitmap {
+        val small = Bitmap.createScaledBitmap(renderPainting(sketch, SIZE), SQUINT_PX, SQUINT_PX, true)
+        return Bitmap.createScaledBitmap(small, SIZE, SIZE, true)
+    }
+
+    /**
+     * The ControlNet hint (white edges on black, 512 px):
+     *  - boundaries between COLOUR MASSES of the squinted painting, found
+     *    per colour channel (red / green / blue separately), so two
+     *    colours of similar brightness still get an edge between them;
+     *  - plus thin pen strokes drawn as-is (deliberate detail lines).
+     */
+    fun renderHint(sketch: Sketch): Bitmap {
+        val squint = renderSquint(sketch)
+        val n = SIZE * SIZE
+        val px = IntArray(n)
+        squint.getPixels(px, 0, SIZE, 0, 0, SIZE, SIZE)
+        val edges = BooleanArray(n)
+        for (shift in intArrayOf(16, 8, 0)) {
+            val channel = IntArray(n) { i ->
+                val v = (px[i] shr shift) and 0xFF
+                (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+            }
+            val chBmp = Bitmap.createBitmap(channel, SIZE, SIZE, Bitmap.Config.ARGB_8888)
+            val e = CannyEdgeDetector.detectEdges(chBmp, SIZE, 12f, 32f)
+            val ep = IntArray(n)
+            e.getPixels(ep, 0, SIZE, 0, 0, SIZE, SIZE)
+            for (i in 0 until n) if ((ep[i] and 0xFF) > 127) edges[i] = true
+        }
+        val out = IntArray(n) { if (edges[it]) Color.WHITE else Color.BLACK }
+        val bitmap = Bitmap.createBitmap(out, SIZE, SIZE, Bitmap.Config.ARGB_8888)
+        // Pen-thin strokes are intentional detail: keep them crisp.
+        val canvas = Canvas(bitmap)
+        val paint = Paint().apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            strokeWidth = 2f
+            isAntiAlias = true
+        }
+        for (stroke in sketch.strokes) {
+            if (stroke.width > PEN_MAX_WIDTH || stroke.points.size < 2) continue
+            val path = Path()
+            val pts = stroke.points
             path.moveTo(pts[0].x * SIZE, pts[0].y * SIZE)
             for (i in 1 until pts.size) path.lineTo(pts[i].x * SIZE, pts[i].y * SIZE)
             canvas.drawPath(path, paint)

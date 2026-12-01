@@ -32,6 +32,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -175,17 +176,19 @@ fun SketchScreen(
     var voiceStatus by remember { mutableStateOf<String?>(null) }
     var typedLabel by remember { mutableStateOf("") }
 
+    // Current paint colour; naming applies to it ("blue = water").
+    var currentColor by remember { mutableStateOf(PALETTE[0]) }
+
     fun applyLabel(text: String) {
-        val pending = sketch.unlabelledStrokes().size
-        if (pending == 0) {
-            voiceStatus = "Draw the shape first, then name it."
-            return
-        }
-        val next = sketch.labelPending(text)
-        if (next !== sketch) {
-            sketch = next
-            voiceStatus = "Named $pending stroke${if (pending == 1) "" else "s"}: \"${text.trim()}\""
-        }
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        sketch = sketch.nameColor(currentColor, clean)
+        // Move to the next unnamed colour, so the next thing you paint
+        // gets its own key (the old flow: draw, name, draw the next).
+        val next = PALETTE.firstOrNull { it !in sketch.colorNames }
+        voiceStatus = "This colour = \"$clean\"" +
+            if (next != null) " · switched to a new colour for the next thing" else ""
+        if (next != null) currentColor = next
     }
 
     fun startListening() {
@@ -219,10 +222,6 @@ fun SketchScreen(
             listening = false
             return
         }
-        if (sketch.unlabelledStrokes().isEmpty()) {
-            voiceStatus = "Draw the shape first, then tap the mic and say what it is."
-            return
-        }
         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         if (granted) startListening() else micPermission.launch(Manifest.permission.RECORD_AUDIO)
@@ -246,8 +245,9 @@ fun SketchScreen(
         }
     }
 
-    // What the AI would get right now (shown when there's no painting yet).
-    val hintPreview: Bitmap = remember(sketch) { SketchConditioning.renderHint(sketch) }
+    // What the AI "sees" right now: the squinted painting (shown when
+    // there's no AI painting yet). Cheap — two rescales.
+    val hintPreview: Bitmap = remember(sketch) { SketchConditioning.renderSquint(sketch) }
     val promptPreview = remember(sketch) { SketchConditioning.buildPrompt(sketch) }
 
     // safeDrawingPadding: targetSdk 35 draws edge-to-edge, so without it
@@ -275,7 +275,7 @@ fun SketchScreen(
                 val painting = pipelineState.preview
                 Image(
                     bitmap = (painting ?: hintPreview).asImageBitmap(),
-                    contentDescription = if (painting != null) "AI painting" else "Line hint the AI will follow",
+                    contentDescription = if (painting != null) "AI painting" else "Your painting as the AI reads it",
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(1f)
@@ -286,7 +286,7 @@ fun SketchScreen(
                         "AI painting — ${pipelineState.stage} · ${pipelineState.stageLabel}" +
                             if (pipelineState.totalSteps > 0) " · step ${pipelineState.step}/${pipelineState.totalSteps}" else ""
                     } else {
-                        "No painting yet — this is the line hint the AI will follow."
+                        "No painting yet — this is your painting the way the AI reads it (squinted: big shapes and colours only)."
                     },
                     modifier = Modifier.padding(top = 4.dp),
                 )
@@ -368,23 +368,24 @@ fun SketchScreen(
                         sketch = sketch,
                         erasing = erasing,
                         brush = brush,
+                        color = currentColor,
                         onStroke = { pts, erase ->
                             sketch = if (erase) {
-                                sketch.eraseAlong(pts, ERASER_RADIUS)
+                                sketch.eraseAlong(pts, maxOf(ERASER_RADIUS, brush / 2f))
                             } else {
-                                sketch.addStroke(pts, brush)
+                                sketch.addStroke(pts, brush, currentColor)
                             }
                         },
                         modifier = Modifier.aspectRatio(1f, matchHeightConstraintsFirst = true),
                     )
                 }
-                val pending = sketch.unlabelledStrokes().size
+                val currentName = sketch.nameOf(currentColor)
                 Text(
                     when {
-                        listening -> "Listening… ${heard.ifBlank { "say what you drew" }}"
-                        pending > 0 -> "$pending stroke${if (pending == 1) "" else "s"} waiting for a name — tap the mic and say it."
-                        sketch.isEmpty -> "Draw a shape, then tap the mic and say what it is."
-                        else -> "Draw the next thing, then name it."
+                        listening -> "Listening… ${heard.ifBlank { "say what this colour is" }}"
+                        currentName != null -> "Painting: $currentName"
+                        sketch.isEmpty -> "Pick a colour, block in a shape with a big brush, then tap the mic and say what it is."
+                        else -> "This colour has no name yet — tap the mic and say what it is (e.g. \"water\")."
                     },
                     modifier = Modifier.padding(top = 4.dp),
                 )
@@ -403,12 +404,12 @@ fun SketchScreen(
                         value = typedLabel,
                         onValueChange = { typedLabel = it },
                         singleLine = true,
-                        placeholder = { Text("or type: white pillars") },
+                        placeholder = { Text("or type what this colour is") },
                         modifier = Modifier.weight(1f),
                     )
                     Spacer(Modifier.width(4.dp))
                     OutlinedButton(
-                        onClick = { applyLabel(typedLabel); if (sketch.unlabelledStrokes().isEmpty()) typedLabel = "" },
+                        onClick = { applyLabel(typedLabel); typedLabel = "" },
                         enabled = typedLabel.isNotBlank(),
                     ) { Text("Name") }
                 }
@@ -419,26 +420,62 @@ fun SketchScreen(
                     if (erasing) Button(onClick = {}) { Text("Eraser") }
                     else OutlinedButton(onClick = { erasing = true }) { Text("Eraser") }
                     Spacer(Modifier.width(8.dp))
-                    OutlinedButton(onClick = { changeBrush(1f / BRUSH_STEP) }, enabled = brush > MIN_BRUSH) { Text("−") }
-                    Box(
-                        modifier = Modifier.size(40.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        // Brush preview dot, at a scale that fits the box.
+                    // Brush size: log scale from pen line to big block brush.
+                    Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
                         Box(
                             Modifier
-                                .size((4f + 32f * (brush - MIN_BRUSH) / (MAX_BRUSH - MIN_BRUSH)).dp)
-                                .background(Color(0xFF333333), CircleShape),
+                                .size((3f + 30f * brushFraction(brush)).dp)
+                                .background(Color(currentColor), CircleShape)
+                                .border(1.dp, Color.Gray, CircleShape),
                         )
                     }
-                    OutlinedButton(onClick = { changeBrush(BRUSH_STEP) }, enabled = brush < MAX_BRUSH) { Text("+") }
+                    Slider(
+                        value = brushFraction(brush),
+                        onValueChange = { brush = brushFromFraction(it); erasing = false },
+                        modifier = Modifier.width(160.dp),
+                    )
                     Spacer(Modifier.width(8.dp))
                     OutlinedButton(onClick = { sketch = sketch.undo() }, enabled = !sketch.isEmpty) { Text("Undo") }
                     Spacer(Modifier.width(4.dp))
                     OutlinedButton(onClick = { sketch = sketch.clear() }, enabled = !sketch.isEmpty) { Text("Clear") }
                 }
+                // Palette: each colour is a key once named.
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .horizontalScroll(rememberScrollState()),
+                ) {
+                    for (c in PALETTE) {
+                        val selected = c == currentColor && !erasing
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Box(
+                                Modifier
+                                    .size(if (selected) 34.dp else 28.dp)
+                                    .background(Color(c), CircleShape)
+                                    .border(
+                                        if (selected) 3.dp else 1.dp,
+                                        if (selected) Color(0xFF7E57C2) else Color.Gray,
+                                        CircleShape,
+                                    )
+                                    .pointerInput(c) {
+                                        awaitEachGesture {
+                                            awaitFirstDown().consume()
+                                            currentColor = c
+                                            erasing = false
+                                        }
+                                    },
+                            )
+                            Text(
+                                (sketch.nameOf(c) ?: "").take(8),
+                                style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                    }
+                }
                 Text(
-                    "Pen: double-press = eraser · squeeze = name it · slide = brush size" +
+                    "Pen: double-press = eraser · squeeze = name this colour · slide = brush size" +
                         (PenInput.lastSeen?.let { "\nLast pen input: $it" } ?: "\nNo pen gesture received yet"),
                     modifier = Modifier.padding(top = 2.dp),
                 )
@@ -486,13 +523,13 @@ fun SketchScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
                                     .padding(end = 6.dp)
-                                    .border(1.dp, labelColor(label.colorIndex), CircleShape)
+                                    .border(1.dp, Color(label.color), CircleShape)
                                     .padding(start = 10.dp),
                             ) {
                                 Box(
                                     Modifier
                                         .size(10.dp)
-                                        .background(labelColor(label.colorIndex), CircleShape),
+                                        .background(Color(label.color), CircleShape),
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text("${label.text} (${label.strokeIds.size})")
@@ -517,6 +554,7 @@ private fun SketchCanvas(
     sketch: Sketch,
     erasing: Boolean,
     brush: Float,
+    color: Int,
     onStroke: (points: List<SketchPoint>, erase: Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -529,12 +567,13 @@ private fun SketchCanvas(
             isAntiAlias = true
             textSize = 34f
             isFakeBoldText = true
+            setShadowLayer(6f, 0f, 0f, android.graphics.Color.WHITE)
         }
     }
 
     Canvas(
         modifier = modifier
-            .background(Color.White)
+            .background(Color(SketchConditioning.PAPER))
             .border(1.dp, Color.Gray)
             .pointerInput(Unit) {
                 awaitEachGesture {
@@ -582,8 +621,7 @@ private fun SketchCanvas(
         }
 
         for (stroke in sketch.strokes) {
-            val label = sketch.labelOf(stroke.id)
-            val color = label?.let { labelColor(it.colorIndex) } ?: Color(0xFF333333)
+            val color = Color(stroke.color)
             if (stroke.points.size == 1) {
                 drawCircle(
                     color,
@@ -597,28 +635,47 @@ private fun SketchCanvas(
         current?.let { pts ->
             if (pts.size > 1) {
                 if (currentErasing) {
-                    drawPath(pathOf(pts), Color(0x55E53935), style = styleFor(ERASER_RADIUS * 2f))
+                    drawPath(pathOf(pts), Color(0x55E53935), style = styleFor(maxOf(ERASER_RADIUS * 2f, brush)))
                 } else {
-                    drawPath(pathOf(pts), Color(0xFF333333), style = styleFor(brush))
+                    drawPath(pathOf(pts), Color(color), style = styleFor(brush))
                 }
             }
         }
         // Label names above their strokes.
         for (label in sketch.labels) {
             val b = sketch.bounds(label.strokeIds) ?: continue
-            textPaint.color = labelColor(label.colorIndex).toArgb()
+            // Name in dark text with a light halo so it reads on any colour.
+            textPaint.color = android.graphics.Color.BLACK
             val y = (b[1] * h - 8f).coerceAtLeast(textPaint.textSize)
             drawContext.canvas.nativeCanvas.drawText(label.text, b[0] * w, y, textPaint)
         }
     }
 }
 
-private val LABEL_COLORS = listOf(
-    Color(0xFF1E88E5), Color(0xFFE53935), Color(0xFF43A047), Color(0xFF8E24AA),
-    Color(0xFFFB8C00), Color(0xFF00897B), Color(0xFF6D4C41), Color(0xFFD81B60),
-)
+/** Paint colours. Each becomes a key once named ("blue = water"). */
+private val PALETTE: List<Int> = listOf(
+    0xFF2B2B2E, // ink
+    0xFFFFFFFF, // white
+    0xFFBFC5CC, // cloud grey
+    0xFF7A7F87, // stone
+    0xFF8EC5F0, // sky
+    0xFF2F6FA8, // deep water
+    0xFF6FB3A8, // mist teal
+    0xFF4C8A3F, // green
+    0xFF2E4D2A, // dark green
+    0xFF7A4A2A, // wood
+    0xFFC0392B, // red
+    0xFFE0A526, // gold
+    0xFFE8A0BF, // blossom
+    0xFF6B4C9A, // violet
+).map { it.toInt() }
 
-private fun labelColor(index: Int): Color = LABEL_COLORS[index.mod(LABEL_COLORS.size)]
+/** Brush width <-> slider position (0..1), log scale: pen line .. big block. */
+private fun brushFraction(width: Float): Float =
+    (kotlin.math.ln(width / MIN_BRUSH) / kotlin.math.ln(MAX_BRUSH / MIN_BRUSH)).coerceIn(0f, 1f)
+
+private fun brushFromFraction(f: Float): Float =
+    (MIN_BRUSH * kotlin.math.exp(f * kotlin.math.ln(MAX_BRUSH / MIN_BRUSH))).coerceIn(MIN_BRUSH, MAX_BRUSH)
 
 private const val AUTO_REPAINT_DELAY_MS = 900L
 

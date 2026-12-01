@@ -1,17 +1,17 @@
 package com.chao.scenbox.sketch
 
 /**
- * The drawing-pad model — Chao's original idea:
+ * The painting model — Chao's idea, refined (2026-12-02):
  *
- *   Draw a few vertical rectangles, say "white pillars" -> the AI paints
- *   pillars there. Draw horizontal lines below, say "stairs" -> stairs
- *   appear below the pillars.
+ *   Paint rough COLOUR BLOCKS like a digital artist's first pass, with
+ *   big brushes. Each colour is a key: say "blue is water", "white is
+ *   pillars", and everything painted in that colour means that thing.
+ *   The AI then reads the broad feel (a squinted, shrunk version — the
+ *   artist's thumbnail trick) rather than every edge.
  *
- * So a sketch is just strokes plus labels. A label names a GROUP of
- * strokes: when Chao names something, every stroke drawn since the last
- * label (the "unlabelled" ones) joins that label. Strokes nobody named
- * still shape the picture (they are in the ControlNet hint), they just
- * carry no words.
+ * So a sketch is strokes (each with a colour and width) plus a colour ->
+ * name map. Unnamed colours still shape the picture, they just carry no
+ * words.
  *
  * Coordinates are normalised 0..1 (x right, y down) on a square canvas,
  * so the sketch maps 1:1 onto the 512x512 hint whatever the screen size.
@@ -22,20 +22,29 @@ data class SketchPoint(val x: Float, val y: Float)
 
 /**
  * [width] is the brush width as a fraction of the canvas side, so it
- * looks the same on screen and in the 512px hint.
+ * looks the same on screen and in the 512px hint. [color] is ARGB.
  */
-data class Stroke(val id: Long, val points: List<SketchPoint>, val width: Float = DEFAULT_BRUSH)
+data class Stroke(
+    val id: Long,
+    val points: List<SketchPoint>,
+    val width: Float = DEFAULT_BRUSH,
+    val color: Int = INK,
+)
 
-const val DEFAULT_BRUSH = 0.006f
-const val MIN_BRUSH = 0.002f
-const val MAX_BRUSH = 0.04f
+/** Brush widths, as a fraction of the canvas side: pen line .. big block brush. */
+const val DEFAULT_BRUSH = 0.04f
+const val MIN_BRUSH = 0.003f
+const val MAX_BRUSH = 0.25f
 
+/** Default pen colour (dark grey). */
+const val INK: Int = 0xFF333333.toInt()
+
+/** A named colour and the strokes painted in it. [id] is the colour as a Long. */
 data class SketchLabel(
     val id: Long,
     val text: String,
     val strokeIds: Set<Long>,
-    /** Index into the UI palette so each label keeps its colour. */
-    val colorIndex: Int,
+    val color: Int,
 )
 
 /** Painting style chips. `prompt` is what the AI reads. */
@@ -64,28 +73,58 @@ enum class FollowLines(val title: String, val strength: Float, val end: Float) {
 
 data class Sketch(
     val strokes: List<Stroke> = emptyList(),
-    val labels: List<SketchLabel> = emptyList(),
+    /** Colour key: ARGB colour -> what it means ("water", "white pillars"). */
+    val colorNames: Map<Int, String> = emptyMap(),
     val style: SketchStyle = SketchStyle.CELESTIAL,
-    val follow: FollowLines = FollowLines.BALANCED,
+    val follow: FollowLines = FollowLines.LOOSE,
     private val nextId: Long = 1L,
 ) {
     val isEmpty: Boolean get() = strokes.isEmpty()
 
-    fun labelOf(strokeId: Long): SketchLabel? = labels.firstOrNull { strokeId in it.strokeIds }
+    /** Named colours that are actually used on the canvas. */
+    val labels: List<SketchLabel>
+        get() = colorNames.mapNotNull { (color, text) ->
+            val ids = strokes.filter { it.color == color }.mapTo(HashSet()) { it.id }
+            if (ids.isEmpty()) null else SketchLabel(color.toLong(), text, ids, color)
+        }
 
-    /** Strokes not yet in any label — the ones the next spoken name will take. */
-    fun unlabelledStrokes(): List<Stroke> {
-        val named = labels.flatMapTo(HashSet()) { it.strokeIds }
-        return strokes.filter { it.id !in named }
-    }
+    fun nameOf(color: Int): String? = colorNames[color]
 
-    fun addStroke(points: List<SketchPoint>, width: Float = DEFAULT_BRUSH): Sketch {
+    /** Strokes whose colour has no name yet. */
+    fun unlabelledStrokes(): List<Stroke> = strokes.filter { it.color !in colorNames }
+
+    fun addStroke(points: List<SketchPoint>, width: Float = DEFAULT_BRUSH, color: Int = INK): Sketch {
         if (points.isEmpty()) return this
         return copy(
-            strokes = strokes + Stroke(nextId, points, width.coerceIn(MIN_BRUSH, MAX_BRUSH)),
+            strokes = strokes + Stroke(nextId, points, width.coerceIn(MIN_BRUSH, MAX_BRUSH), color),
             nextId = nextId + 1,
         )
     }
+
+    /** Say what a colour means. Renaming a colour just replaces its name. */
+    fun nameColor(color: Int, text: String): Sketch {
+        val clean = text.trim().trimEnd('.', '!', '?').trim()
+        if (clean.isEmpty()) return this
+        return copy(colorNames = colorNames + (color to clean))
+    }
+
+    /** Forget a colour's name; its paint stays. */
+    fun removeLabel(labelId: Long): Sketch = copy(colorNames = colorNames - labelId.toInt())
+
+    /** Remove a colour's name AND everything painted in it. */
+    fun eraseLabel(labelId: Long): Sketch {
+        val color = labelId.toInt()
+        return copy(strokes = strokes.filter { it.color != color }, colorNames = colorNames - color)
+    }
+
+    /** Undo the last stroke (colour names are kept). */
+    fun undo(): Sketch = if (strokes.isEmpty()) this else copy(strokes = strokes.dropLast(1))
+
+    fun clear(): Sketch = copy(strokes = emptyList(), colorNames = emptyMap())
+
+    fun withStyle(newStyle: SketchStyle): Sketch = copy(style = newStyle)
+
+    fun withFollow(newFollow: FollowLines): Sketch = copy(follow = newFollow)
 
     /**
      * Stroke eraser: removes every stroke the eraser path passes over
@@ -110,72 +149,8 @@ data class Sketch(
             }
         }
         if (hit.isEmpty()) return this
-        return copy(
-            strokes = strokes.filter { it.id !in hit },
-            labels = labels
-                .map { it.copy(strokeIds = it.strokeIds - hit) }
-                .filter { it.strokeIds.isNotEmpty() },
-        )
+        return copy(strokes = strokes.filter { it.id !in hit })
     }
-
-    /**
-     * Name every unlabelled stroke. If the text matches an existing
-     * label ("pillars" again after drawing one more pillar), the strokes
-     * join that label instead of making a second one.
-     * Returns this unchanged if there is nothing unlabelled or no text.
-     */
-    fun labelPending(text: String): Sketch {
-        val clean = text.trim().trimEnd('.', '!', '?').trim()
-        val pending = unlabelledStrokes().map { it.id }.toSet()
-        if (clean.isEmpty() || pending.isEmpty()) return this
-        val existing = labels.firstOrNull { it.text.equals(clean, ignoreCase = true) }
-        return if (existing != null) {
-            copy(labels = labels.map {
-                if (it.id == existing.id) it.copy(strokeIds = it.strokeIds + pending) else it
-            })
-        } else {
-            val color = (labels.maxOfOrNull { it.colorIndex } ?: -1) + 1
-            copy(
-                labels = labels + SketchLabel(nextId, clean, pending, color),
-                nextId = nextId + 1,
-            )
-        }
-    }
-
-    fun renameLabel(labelId: Long, text: String): Sketch {
-        val clean = text.trim()
-        if (clean.isEmpty()) return this
-        return copy(labels = labels.map { if (it.id == labelId) it.copy(text = clean) else it })
-    }
-
-    /** Remove the name only; its strokes become unlabelled again. */
-    fun removeLabel(labelId: Long): Sketch = copy(labels = labels.filter { it.id != labelId })
-
-    /** Remove the label AND its strokes. */
-    fun eraseLabel(labelId: Long): Sketch {
-        val label = labels.firstOrNull { it.id == labelId } ?: return this
-        return copy(
-            strokes = strokes.filter { it.id !in label.strokeIds },
-            labels = labels.filter { it.id != labelId },
-        )
-    }
-
-    /** Undo the last stroke; a label left with no strokes disappears. */
-    fun undo(): Sketch {
-        val last = strokes.lastOrNull() ?: return this
-        return copy(
-            strokes = strokes.dropLast(1),
-            labels = labels
-                .map { it.copy(strokeIds = it.strokeIds - last.id) }
-                .filter { it.strokeIds.isNotEmpty() },
-        )
-    }
-
-    fun clear(): Sketch = copy(strokes = emptyList(), labels = emptyList())
-
-    fun withStyle(newStyle: SketchStyle): Sketch = copy(style = newStyle)
-
-    fun withFollow(newFollow: FollowLines): Sketch = copy(follow = newFollow)
 
     /** Bounding box (minX, minY, maxX, maxY) of a set of strokes, or null. */
     fun bounds(strokeIds: Set<Long>): FloatArray? {
@@ -184,14 +159,19 @@ data class Sketch(
         var any = false
         for (s in strokes) {
             if (s.id !in strokeIds) continue
+            val r = s.width / 2f
             for (p in s.points) {
                 any = true
-                if (p.x < minX) minX = p.x
-                if (p.y < minY) minY = p.y
-                if (p.x > maxX) maxX = p.x
-                if (p.y > maxY) maxY = p.y
+                if (p.x - r < minX) minX = p.x - r
+                if (p.y - r < minY) minY = p.y - r
+                if (p.x + r > maxX) maxX = p.x + r
+                if (p.y + r > maxY) maxY = p.y + r
             }
         }
-        return if (any) floatArrayOf(minX, minY, maxX, maxY) else null
+        return if (any) {
+            floatArrayOf(minX.coerceAtLeast(0f), minY.coerceAtLeast(0f), maxX.coerceAtMost(1f), maxY.coerceAtMost(1f))
+        } else {
+            null
+        }
     }
 }
