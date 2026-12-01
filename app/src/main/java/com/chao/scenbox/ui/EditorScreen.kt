@@ -3,7 +3,9 @@ package com.chao.scenbox.ui
 import android.view.MotionEvent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateRotation
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -31,8 +33,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.awaitEachGesture
+import androidx.compose.ui.input.pointer.awaitFirstDown
+import androidx.compose.ui.input.pointer.awaitPointerEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import com.chao.scenbox.ai.DiffusionEngine
@@ -86,10 +92,13 @@ import kotlin.math.sqrt
  *   so pinch/pan looked dead on device while 1-finger drags (bigger
  *   deltas, partial accumulation) seemed to work. The holder is updated
  *   synchronously on every touch event, so deltas accumulate correctly.
- * - The left preview pane has its own `detectTransformGestures` handler
+ * - The left preview pane has its own transform-gesture handler
  *   (drag pans, pinch zooms, twist rotates the same shared camera) for
  *   fingers that land on the left instead of the 3D view, plus on-screen
  *   Zoom in/out and Pan buttons as a fallback if gestures ever fail.
+ *   It is an explicit awaitEachGesture loop, not detectTransformGestures:
+ *   that API has no gesture-end callback in Compose 1.7, and the
+ *   pipeline must be notified once, when the gesture ends.
  *
  * Generation wired (QNN engine step — NOT tested on device yet):
  * - Generation stage badge + Generate / Stop / Full detail buttons
@@ -404,15 +413,32 @@ fun EditorScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .pointerInput(Unit) {
-                            detectTransformGestures(
-                                onGestureEnd = {
-                                    // Camera moved: new viewpoint -> new hint.
-                                    if (engine.isReady) {
-                                        pipeline.onCameraChanged(sceneHolder.current)
+                            // detectTransformGestures has NO onGestureEnd
+                            // parameter in Compose 1.7 (BOM 2024.09.00) —
+                            // passing one was run #8's only compile error.
+                            // So track the gesture explicitly: apply
+                            // pan/zoom/rotation deltas per event, and
+                            // notify the pipeline ONCE, when all fingers
+                            // lift (mirrors handleTouch's ACTION_UP path:
+                            // a tap does not re-generate, a real move
+                            // restarts at rough with the new viewpoint).
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                var moved = false
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pan = event.calculatePan()
+                                    val zoom = event.calculateZoom()
+                                    val rotation = event.calculateRotation()
+                                    if (pan != Offset.Zero || zoom != 1f || rotation != 0f) {
+                                        moved = true
+                                        applyCameraDelta(pan.x, pan.y, zoom, rotation)
                                     }
-                                },
-                            ) { _, pan, zoom, rotation ->
-                                applyCameraDelta(pan.x, pan.y, zoom, rotation)
+                                    event.changes.forEach { it.consume() }
+                                } while (event.changes.any { it.pressed })
+                                if (moved && engine.isReady) {
+                                    pipeline.onCameraChanged(sceneHolder.current)
+                                }
                             }
                         },
                 ) {
