@@ -318,10 +318,30 @@ fun SketchScreen(
                 if (modelsPresentState && !activeEngine.isReady &&
                     activeEngine.statusMessage.startsWith("AI failed")
                 ) {
-                    Button(
-                        onClick = { loadAttempt++ },
-                        modifier = Modifier.padding(top = 8.dp),
-                    ) { Text("Retry loading AI") }
+                    Row(modifier = Modifier.padding(top = 8.dp)) {
+                        Button(onClick = { loadAttempt++ }) { Text("Retry loading AI") }
+                        val diag = activeEngine.diagnostics
+                        if (diag != null) {
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(onClick = {
+                                val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(android.content.Intent.EXTRA_SUBJECT, "AiAmPainter NPU diagnostics")
+                                    putExtra(android.content.Intent.EXTRA_TEXT, diag)
+                                }
+                                context.startActivity(android.content.Intent.createChooser(send, "Share diagnostics"))
+                            }) { Text("Share diagnostics") }
+                        }
+                    }
+                    activeEngine.diagnostics?.let { diag ->
+                        androidx.compose.foundation.text.selection.SelectionContainer {
+                            Text(
+                                diag,
+                                style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
+                    }
                 }
                 importStatus?.let { Text(it, modifier = Modifier.padding(top = 4.dp)) }
                 Text(

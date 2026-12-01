@@ -47,6 +47,10 @@ interface DiffusionEngine {
     val isReady: Boolean
     val statusMessage: String // e.g. "Models missing: stable_diffusion_v1_5" — shown in UI
 
+    /** After a failed load: native libs found + the NPU's own log lines,
+     *  for Chao to share. Null when there's nothing to report. */
+    val diagnostics: String? get() = null
+
     /** Load sessions (text encoder, UNet, ControlNet, VAE). Suspends; may take seconds. */
     suspend fun load()
 
