@@ -314,8 +314,16 @@ class QnnDiffusionEngine(
             val modelInput = sched.scaleModelInput(latents, i)
 
             // Two UNet passes (uncond + cond), each with ControlNet residuals.
-            val uncondOut = runUnetPass(sess, sp, modelInput, timestep, uncondEmb, controlImage)
-            val condOut = runUnetPass(sess, sp, modelInput, timestep, condEmb, controlImage)
+            // ControlNet guides the layout early, then lets go: after
+            // controlEnd of the steps its residuals are zero (and it
+            // isn't run at all, which also saves ~40% of a step).
+            val controlScale = if (i < (steps * request.controlEnd).toInt().coerceAtLeast(1)) {
+                request.controlStrength
+            } else {
+                0f
+            }
+            val uncondOut = runUnetPass(sess, sp, modelInput, timestep, uncondEmb, controlImage, controlScale)
+            val condOut = runUnetPass(sess, sp, modelInput, timestep, condEmb, controlImage, controlScale)
             val combined = FloatArray(condOut.size) { idx ->
                 uncondOut[idx] + CFG_SCALE * (condOut[idx] - uncondOut[idx])
             }
@@ -386,6 +394,7 @@ class QnnDiffusionEngine(
         timestep: Int,
         textEmb: FloatArray,
         controlImage: FloatArray,
+        controlScale: Float,
     ): FloatArray {
         val unetSession = sess["unet"] ?: throw IllegalStateException("UNet session missing")
         val unetSpec = sp["unet"] ?: throw IllegalStateException("UNet metadata missing")
@@ -394,7 +403,7 @@ class QnnDiffusionEngine(
 
         // ControlNet first: residuals for this step.
         val residuals = mutableMapOf<String, FloatArray>()
-        if (controlSession != null && controlSpec != null) {
+        if (controlSession != null && controlSpec != null && controlScale > 0f) {
             val cnInputs = mutableMapOf<String, OnnxTensor>()
             for ((key, s) in controlSpec) {
                 if (!key.startsWith("in:")) continue
@@ -412,7 +421,9 @@ class QnnDiffusionEngine(
                 // Result.get(String) returns Optional<OnnxValue>, not
                 // OnnxValue — unwrap it (get(int) is the direct one).
                 val value = cnOutputs[s.graphName].orElse(null) ?: continue
-                residuals[s.name] = readTensor(s, value)
+                val r = readTensor(s, value)
+                if (controlScale != 1f) for (k in r.indices) r[k] *= controlScale
+                residuals[s.name] = r
             }
             cnInputs.values.forEach { it.close() }
             cnOutputs.close()
@@ -440,6 +451,11 @@ class QnnDiffusionEngine(
                     }
                     if (mapped != null) {
                         unetInputs[s.graphName] = makeTensor(s, mapped)
+                    } else if (s.name.startsWith("controlnet_")) {
+                        // ControlNet off for this step: zero residuals
+                        // (the graph still requires the inputs).
+                        val n = s.elementCount.toInt().coerceAtLeast(1)
+                        unetInputs[s.graphName] = makeTensor(s, FloatArray(n))
                     }
                 }
             }

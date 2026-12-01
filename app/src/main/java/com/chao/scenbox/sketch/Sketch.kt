@@ -55,10 +55,18 @@ enum class SketchStyle(val title: String, val prompt: String) {
     PHOTO("Photo", "photorealistic, cinematic lighting"),
 }
 
+/** How closely the painting follows the drawn lines (ControlNet strength / end). */
+enum class FollowLines(val title: String, val strength: Float, val end: Float) {
+    LOOSE("Loose", 0.45f, 0.4f),
+    BALANCED("Balanced", 0.7f, 0.6f),
+    STRICT("Strict", 1.0f, 1.0f),
+}
+
 data class Sketch(
     val strokes: List<Stroke> = emptyList(),
     val labels: List<SketchLabel> = emptyList(),
     val style: SketchStyle = SketchStyle.CELESTIAL,
+    val follow: FollowLines = FollowLines.BALANCED,
     private val nextId: Long = 1L,
 ) {
     val isEmpty: Boolean get() = strokes.isEmpty()
@@ -166,6 +174,8 @@ data class Sketch(
     fun clear(): Sketch = copy(strokes = emptyList(), labels = emptyList())
 
     fun withStyle(newStyle: SketchStyle): Sketch = copy(style = newStyle)
+
+    fun withFollow(newFollow: FollowLines): Sketch = copy(follow = newFollow)
 
     /** Bounding box (minX, minY, maxX, maxY) of a set of strokes, or null. */
     fun bounds(strokeIds: Set<Long>): FloatArray? {

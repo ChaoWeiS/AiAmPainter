@@ -11,6 +11,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -68,6 +69,7 @@ import com.chao.scenbox.ai.ModelImporter
 import com.chao.scenbox.ai.ModelManager
 import com.chao.scenbox.ai.QnnDiffusionEngine
 import com.chao.scenbox.sketch.DEFAULT_BRUSH
+import com.chao.scenbox.sketch.FollowLines
 import com.chao.scenbox.sketch.MAX_BRUSH
 import com.chao.scenbox.sketch.MIN_BRUSH
 import com.chao.scenbox.sketch.PenGesture
@@ -440,9 +442,11 @@ fun SketchScreen(
                         (PenInput.lastSeen?.let { "\nLast pen input: $it" } ?: "\nNo pen gesture received yet"),
                     modifier = Modifier.padding(top = 2.dp),
                 )
-                // Style: one row of toggles.
+                // Style: one row of toggles, scrolls sideways.
                 Row(
-                    modifier = Modifier.padding(top = 4.dp),
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     for (style in SketchStyle.entries) {
@@ -453,18 +457,49 @@ fun SketchScreen(
                         }
                     }
                 }
-                // Labels: colour dot, name, remove-name (strokes stay) / erase (strokes go).
-                for (label in sketch.labels) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            Modifier
-                                .size(12.dp)
-                                .background(labelColor(label.colorIndex), CircleShape),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("${label.text} (${label.strokeIds.size})", modifier = Modifier.weight(1f))
-                        TextButton(onClick = { sketch = sketch.removeLabel(label.id) }) { Text("Unname") }
-                        TextButton(onClick = { sketch = sketch.eraseLabel(label.id) }) { Text("Erase") }
+                // How closely the painting sticks to the lines.
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(top = 4.dp),
+                ) {
+                    Text("Follow lines:")
+                    for (f in FollowLines.entries) {
+                        if (f == sketch.follow) {
+                            Button(onClick = {}) { Text(f.title) }
+                        } else {
+                            OutlinedButton(onClick = { sketch = sketch.withFollow(f) }) { Text(f.title) }
+                        }
+                    }
+                }
+                // Labels: one sideways-scrolling row so a long list can't
+                // squeeze the canvas (it shrank to a stamp on the Pad).
+                if (sketch.labels.isNotEmpty()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .padding(top = 4.dp)
+                            .horizontalScroll(rememberScrollState()),
+                    ) {
+                        for (label in sketch.labels) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .padding(end = 6.dp)
+                                    .border(1.dp, labelColor(label.colorIndex), CircleShape)
+                                    .padding(start = 10.dp),
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(10.dp)
+                                        .background(labelColor(label.colorIndex), CircleShape),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("${label.text} (${label.strokeIds.size})")
+                                TextButton(onClick = { sketch = sketch.removeLabel(label.id) }) { Text("Unname") }
+                                TextButton(onClick = { sketch = sketch.eraseLabel(label.id) }) { Text("Erase") }
+                            }
+                        }
                     }
                 }
             }

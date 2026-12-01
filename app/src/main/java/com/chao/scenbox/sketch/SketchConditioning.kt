@@ -32,7 +32,8 @@ object SketchConditioning {
 
     const val SIZE = 512
 
-    val NEGATIVE_PROMPT = "blurry, lowres, text, watermark, signature, deformed, ugly, sketch lines"
+    val NEGATIVE_PROMPT = "line art, pencil sketch, hatching, ink drawing, monochrome, flat, " +
+        "blurry, lowres, text, watermark, deformed, ugly"
 
     fun renderHint(sketch: Sketch): Bitmap {
         val bitmap = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
@@ -84,14 +85,17 @@ object SketchConditioning {
             parts.add(phrase)
             used += cost
         }
-        parts.add(styleText)
-        return parts.joinToString(", ")
+        // Style FIRST: CLIP attends most to the start of the prompt, and
+        // with the style last the first Pad test ignored it.
+        return (listOf(styleText) + parts).joinToString(", ")
     }
 
     fun buildRequest(sketch: Sketch): GenerationRequest = GenerationRequest(
         cannyHint = renderHint(sketch),
         prompt = buildPrompt(sketch),
         negativePrompt = NEGATIVE_PROMPT,
+        controlStrength = sketch.follow.strength,
+        controlEnd = sketch.follow.end,
     )
 
     /** Where a bounding box sits, in thirds: "at the top left", "in the center"… */

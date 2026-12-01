@@ -33,6 +33,14 @@ data class GenerationRequest(
     val prompt: String,
     val negativePrompt: String = "text, subtitles, modern clothes, cars, fast cuts, dialogue, harsh daylight, saturated colours, cartoon",
     val seed: Long = 0L,
+    /**
+     * How strongly the picture follows the lines (ControlNet residual
+     * scale), and for what fraction of the steps. 1.0 / 1.0 = copy every
+     * stroke as an edge (the first Pad test looked like ink hatching);
+     * lower lets the model paint freely once the layout is set.
+     */
+    val controlStrength: Float = 0.7f,
+    val controlEnd: Float = 0.6f,
 )
 
 data class GenerationProgress(
