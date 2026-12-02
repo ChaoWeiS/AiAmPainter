@@ -55,7 +55,25 @@ if [ ! -f "$WORK/.setup_done" ]; then
 fi
 # shellcheck disable=SC1091
 source "$WORK/venv/bin/activate"
-python -c "import aimet_onnx" 2>/dev/null || die "AIMET did not install (it needs Linux x86_64 + Python 3.10-3.13)"
+# AIMET + the pinned diffusers/transformers versions come from the model's
+# own requirements files (shipped inside the installed package), so they
+# always match the installed qai-hub-models version.
+if ! python -c "import aimet_onnx" 2>/dev/null; then
+  say "Installing AIMET + Stable Diffusion requirements (matching qai-hub-models)"
+  QAIHM_DIR="$(python -c 'import os, qai_hub_models; print(os.path.dirname(qai_hub_models.__file__))')"
+  for req in "$QAIHM_DIR/models/templates/diffusion/requirements.txt" \
+             "$QAIHM_DIR/models/controlnet_canny/requirements.txt"; do
+    if [ -f "$req" ]; then
+      echo "  pip install -r $req"
+      pip install -r "$req" || die "Installing $req failed"
+    else
+      echo "  (not found: $req)"
+    fi
+  done
+  python -c "import aimet_onnx" 2>/dev/null || pip install "aimet-onnx" || true
+fi
+python -c "import aimet_onnx" 2>/dev/null || die "AIMET still missing — send Claude the lines above"
+python -c "import aimet_onnx, diffusers, transformers; print('AIMET', getattr(aimet_onnx, '__version__', '?'), '| diffusers', diffusers.__version__, '| transformers', transformers.__version__)"
 
 # ---------------------------------------------------------------- token
 if ! qai-hub list-devices >/dev/null 2>&1; then
