@@ -75,6 +75,51 @@ fi
 python -c "import aimet_onnx" 2>/dev/null || die "AIMET still missing — send Claude the lines above"
 python -c "import aimet_onnx, diffusers, transformers; print('AIMET', getattr(aimet_onnx, '__version__', '?'), '| diffusers', diffusers.__version__, '| transformers', transformers.__version__)"
 
+# Work around a qai-hub-models bug in the local-checkpoint path
+# ("'TextEncoderWrapper' object has no attribute 'get_input_spec'").
+python - <<'PYPATCH'
+"""
+Patch a bug in qai-hub-models' checkpoint.onnx_from_pretrained (seen with
+the version pip installs on 2026-12-02): for local / unquantized
+checkpoints it calls get_input_spec()/get_output_spec() on the RAW torch
+wrapper (e.g. TextEncoderWrapper), which doesn't have them:
+  AttributeError: 'TextEncoderWrapper' object has no attribute 'get_input_spec'
+Those methods live on qai-hub-models' own *Base classes (TextEncoderBase,
+UnetBase, ControlUnetBase, VaeDecoderBase, ControlNetBase), which take the
+torch model as their first argument. So: when the raw model lacks them,
+wrap it in the matching base class and ask that. Idempotent.
+"""
+import os
+import sys
+
+import qai_hub_models
+
+path = os.path.join(os.path.dirname(qai_hub_models.__file__), "utils", "checkpoint.py")
+src = open(path, encoding="utf-8").read()
+MARK = "# [aiampainter patch] spec owner"
+if MARK in src:
+    print("checkpoint.py already patched")
+    sys.exit(0)
+
+old = "        fp_model_typed = cast(\"WorkbenchModel\", fp_model)\n"
+if old not in src:
+    print("WARNING: patch anchor not found — qai-hub-models changed; not patching")
+    sys.exit(0)
+
+new = old + '''        ''' + MARK + '''
+        if not hasattr(fp_model, "get_input_spec"):
+            for _base in cls.__mro__[1:]:
+                _n = _base.__name__
+                if (_n.endswith("Base") and "Quantizable" not in _n
+                        and "get_input_spec" in _base.__dict__):
+                    fp_model_typed = cast("WorkbenchModel", _base(fp_model))
+                    break
+'''
+src = src.replace(old, new, 1)
+open(path, "w", encoding="utf-8").write(src)
+print("patched", path)
+PYPATCH
+
 # ---------------------------------------------------------------- token
 if ! qai-hub list-devices >/dev/null 2>&1; then
   WINHOME="$(wslpath "$(cmd.exe /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r')" 2>/dev/null || true)"
