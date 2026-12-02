@@ -37,6 +37,7 @@ import numpy as np
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+IMG_EXT_DS = (".jpg", ".jpeg", ".png", ".webp")
 
 
 def ffmpeg_exe():
@@ -55,13 +56,16 @@ def parse_args():
     p.add_argument("--name", default="mystyle", help="style word, e.g. celestialxianxia")
     p.add_argument("--videos-dir", default=os.path.join(HERE, "videos"),
                    help="folder of video files to include (and where downloads go)")
-    p.add_argument("--max-videos", type=int, default=5)
+    p.add_argument("--max-videos", type=int, default=10)
     p.add_argument("--scene-threshold", type=float, default=0.3)
     p.add_argument("--min-sharpness", type=float, default=60.0,
                    help="frames blurrier than this are dropped")
     p.add_argument("--dup-threshold", type=float, default=1.5,
                    help="colour+layout similarity (0-2) above which a frame repeats the previous one; "
                         "1.5 caught 8/10 known repeats with no false hits on the Celestial video")
+    p.add_argument("--merge-with", default=None,
+                   help="an existing training zip (e.g. celestial_training_set_v3_scenery.zip) to "
+                        "include as-is, captions kept — grows a style with new videos")
     p.add_argument("--no-captioner", action="store_true",
                    help="skip the AI captioner (caption = style word only)")
     return p.parse_args()
@@ -251,12 +255,31 @@ def main():
         if caption and (i + 1) % 20 == 0:
             print(f"  captioned {i + 1}/{len(kept)}")
 
+    merged = 0
+    base = None
+    if args.merge_with:
+        base = args.merge_with if os.path.isabs(args.merge_with) else os.path.join(HERE, args.merge_with)
+        if not zipfile.is_zipfile(base):
+            raise SystemExit(f"--merge-with: not a zip: {base}")
     out = os.path.join(HERE, f"{name}_training_set.zip")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
         for f in kept:
             z.write(f, os.path.basename(f))
             z.write(os.path.splitext(f)[0] + ".txt", os.path.basename(os.path.splitext(f)[0] + ".txt"))
-    print(f"\nDONE: {out}  ({len(kept)} images, style word '{trigger}')")
+        if base:
+            # Earlier set as-is (hand-checked frames + captions), prefixed so
+            # names can't collide with the new frames.
+            with zipfile.ZipFile(base) as zb:
+                for info in zb.infolist():
+                    if info.is_dir():
+                        continue
+                    leaf = os.path.basename(info.filename)
+                    z.writestr("base_" + leaf, zb.read(info))
+                    if leaf.lower().endswith(IMG_EXT_DS):
+                        merged += 1
+    total = len(kept) + merged
+    print(f"\nDONE: {out}  ({len(kept)} new + {merged} from {os.path.basename(base) if base else '-'} "
+          f"= {total} images, style word '{trigger}')")
     print(f"Check a few .txt captions in {work}, then run: train.bat --trigger \"{trigger}\"")
 
 
