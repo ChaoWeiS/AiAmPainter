@@ -101,6 +101,17 @@ PY
   touch "$WORK/.ckpt_done"
 fi
 
+# qai-hub-models only treats a local folder as a Hugging Face checkpoint
+# ("HF_LOCAL") if it contains files named config.yaml + model.safetensor;
+# the real loading then uses the standard from_pretrained (config.json +
+# *.safetensors). Diffusers saves neither marker, so add empty ones —
+# otherwise: "unsupported checkpoint type CheckpointType.INVALID".
+for sub in text_encoder unet vae controlnet; do
+  [ -d "$CKPT/$sub" ] || die "Missing $CKPT/$sub"
+  [ -f "$CKPT/$sub/config.yaml" ] || : > "$CKPT/$sub/config.yaml"
+  [ -f "$CKPT/$sub/model.safetensor" ] || : > "$CKPT/$sub/model.safetensor"
+done
+
 # ---------------------------------------------------------------- 3. calibration data
 if [ ! -f "$WORK/.calib_done" ]; then
   say "3/5 Building calibration data from your training frames"
