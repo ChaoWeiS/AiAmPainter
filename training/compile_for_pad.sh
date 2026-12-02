@@ -35,6 +35,12 @@ say() { printf '\n\033[1;36m== %s ==\033[0m\n' "$*"; }
 die() { printf '\n\033[1;31mERROR: %s\033[0m\nScreenshot this and send it to Claude.\n' "$*"; exit 1; }
 
 [ -d "$KIT" ] || die "Training folder not found: $KIT (pass the right path as the first argument)"
+
+# Everything printed also goes to <kit>/compile_log.txt, so Claude can read
+# it directly from the shared training folder (no screenshots needed).
+LOG="$KIT/compile_log.txt"
+echo "===== run started $(date) =====" >> "$LOG"
+exec > >(tee -a "$LOG") 2>&1
 [ -f "$MODEL_WIN/model_index.json" ] || die "Merged model not found: $MODEL_WIN — run train.bat first"
 mkdir -p "$WORK"
 cd "$WORK"
