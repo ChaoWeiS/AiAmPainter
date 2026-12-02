@@ -85,45 +85,70 @@ python -c "import aimet_onnx, diffusers, transformers; print('AIMET', getattr(ai
 # ("'TextEncoderWrapper' object has no attribute 'get_input_spec'").
 python - <<'PYPATCH'
 """
-Patch a bug in qai-hub-models' checkpoint.onnx_from_pretrained (seen with
-the version pip installs on 2026-12-02): for local / unquantized
-checkpoints it calls get_input_spec()/get_output_spec() on the RAW torch
-wrapper (e.g. TextEncoderWrapper), which doesn't have them:
-  AttributeError: 'TextEncoderWrapper' object has no attribute 'get_input_spec'
-Those methods live on qai-hub-models' own *Base classes (TextEncoderBase,
-UnetBase, ControlUnetBase, VaeDecoderBase, ControlNetBase), which take the
-torch model as their first argument. So: when the raw model lacks them,
-wrap it in the matching base class and ask that. Idempotent.
+Patch a bug in qai-hub-models' checkpoint.onnx_from_pretrained: for local /
+unquantized checkpoints it calls get_input_spec()/get_output_spec() on the
+RAW torch wrapper (e.g. TextEncoderWrapper), which doesn't have them.
+Those methods live on the (abstract) *Base classes and only read
+self.seq_len / self.text_emb_dim (77 / 768 for SD 1.5). So call them on a
+tiny stand-in object carrying those values. Idempotent; replaces v1.
 """
 import os
+import re
 import sys
 
 import qai_hub_models
 
 path = os.path.join(os.path.dirname(qai_hub_models.__file__), "utils", "checkpoint.py")
 src = open(path, encoding="utf-8").read()
-MARK = "# [aiampainter patch] spec owner"
-if MARK in src:
-    print("checkpoint.py already patched")
+V2 = "# [aiampainter patch v2] spec owner"
+if V2 in src:
+    print("checkpoint.py already patched (v2)")
     sys.exit(0)
 
-old = "        fp_model_typed = cast(\"WorkbenchModel\", fp_model)\n"
-if old not in src:
-    print("WARNING: patch anchor not found — qai-hub-models changed; not patching")
+# Remove the v1 block if present.
+src = re.sub(
+    r"        # \[aiampainter patch\] spec owner\n(?:.*\n)*?\s+break\n",
+    "",
+    src,
+    count=1,
+)
+
+anchor = "        fp_model_typed = cast(\"WorkbenchModel\", fp_model)\n"
+if anchor not in src:
+    print("WARNING: patch anchor not found - qai-hub-models changed; not patching")
     sys.exit(0)
 
-new = old + '''        ''' + MARK + '''
-        if not hasattr(fp_model, "get_input_spec"):
+block = anchor + "        " + V2 + "\n" + '''        if not hasattr(fp_model, "get_input_spec"):
+            import types as _aip_types
+
+            def _aip_bind(_base, _name, _owner):
+                for _k in _base.__mro__:
+                    if _name in _k.__dict__:
+                        _raw = _k.__dict__[_name]
+                        if isinstance(_raw, staticmethod):
+                            return _raw.__func__
+                        if isinstance(_raw, classmethod):
+                            return _raw.__func__.__get__(_base)
+                        return _raw.__get__(_owner)
+                raise AttributeError(_name)
+
             for _base in cls.__mro__[1:]:
                 _n = _base.__name__
                 if (_n.endswith("Base") and "Quantizable" not in _n
                         and "get_input_spec" in _base.__dict__):
-                    fp_model_typed = cast("WorkbenchModel", _base(fp_model))
+                    _owner = _aip_types.SimpleNamespace(
+                        seq_len=getattr(cls, "seq_len", 77) if isinstance(getattr(cls, "seq_len", 77), int) else 77,
+                        text_emb_dim=768,
+                        model=fp_model,
+                    )
+                    _owner.get_input_spec = _aip_bind(_base, "get_input_spec", _owner)
+                    _owner.get_output_spec = _aip_bind(_base, "get_output_spec", _owner)
+                    fp_model_typed = _owner
                     break
 '''
-src = src.replace(old, new, 1)
+src = src.replace(anchor, block, 1)
 open(path, "w", encoding="utf-8").write(src)
-print("patched", path)
+print("patched (v2)", path)
 PYPATCH
 
 # ---------------------------------------------------------------- token
