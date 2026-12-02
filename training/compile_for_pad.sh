@@ -151,6 +151,24 @@ open(path, "w", encoding="utf-8").write(src)
 print("patched (v2)", path)
 PYPATCH
 
+# Second qai-hub-models gap: the calibration builder asserts the UNet is the
+# plain-SD UnetBase, but for ControlNet it is ControlUnetBase (which the rest
+# of that code supports). Relax the assert. Idempotent.
+python - <<'PYPATCH2'
+import os, qai_hub_models
+p = os.path.join(os.path.dirname(qai_hub_models.__file__), "models", "templates", "diffusion", "dataset.py")
+s = open(p, encoding="utf-8").read()
+old = "        assert issubclass(unet_cls, UnetBase)\n"
+new = "        assert issubclass(unet_cls, UnetBase) or unet_cls.__name__.startswith(\"ControlUnet\")  # [aiampainter patch]\n"
+if "[aiampainter patch]" in s:
+    print("dataset.py already patched")
+elif old in s:
+    open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+    print("patched", p)
+else:
+    print("WARNING: dataset.py anchor not found; not patching")
+PYPATCH2
+
 # ---------------------------------------------------------------- token
 if ! qai-hub list-devices >/dev/null 2>&1; then
   WINHOME="$(wslpath "$(cmd.exe /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r')" 2>/dev/null || true)"
