@@ -72,6 +72,9 @@ def load():
     pipe = StableDiffusionControlNetPipeline.from_pretrained(BASE_REPO, controlnet=cnet, safety_checker=None)
     pipe.scheduler = pipe.scheduler.__class__.from_config(pipe.scheduler.config, timestep_spacing="trailing")
     pipe.set_progress_bar_config(disable=True)
+    # The sketch ControlNet ships fp16 weights; trace and check everything in fp32
+    # (the cloud compile converts to fp16 itself).
+    pipe = pipe.to(torch.float32)
     for m in (pipe.unet, pipe.controlnet):
         m.set_default_attn_processor()
     return pipe
@@ -119,10 +122,52 @@ def fetch(target, dest):
     return files
 
 
+def _jobs_file():
+    return os.path.join(OUT, "jobs.json")
+
+def _load_jobs():
+    try:
+        return json.load(open(_jobs_file()))
+    except Exception:
+        return {}
+
+def _save_job(name, job_id):
+    j = _load_jobs(); j[name] = job_id
+    json.dump(j, open(_jobs_file(), "w"), indent=2)
+
+
+def _profile(hub, device, name, target):
+    pj = hub.submit_profile_job(model=target, device=device, name=f"aiampainter-sdxs-{name}-profile")
+    st = pj.wait()
+    if not st.success:
+        log(f"[{name}] timing job failed ({st.message}) - {pj.url} (the model itself compiled; carrying on)")
+        return 0.0
+    prof = pj.download_profile()
+    summ = prof.get("execution_summary", {})
+    ms = summ.get("estimated_inference_time", 0) / 1000
+    log(f"[{name}] {ms:.1f} ms per run on {DEVICE_NAME}")
+    return ms
+
+
 def compile_one(hub, device, name, module, inputs, specs):
-    log(f"[{name}] tracing ...")
-    with torch.no_grad():
-        traced = torch.jit.trace(module, tuple(inputs), strict=False, check_trace=False)
+    old = _load_jobs().get(name)
+    if old:
+        cj = hub.get_job(old)
+        if cj.wait().success:
+            log(f"[{name}] reusing the compile that already succeeded ({old})")
+            return cj.get_target_model(), _profile(hub, device, name, cj.get_target_model())
+    if name == "painter":
+        # The fused graph failed AI Hub's TorchScript -> ONNX opset-21 upgrade
+        # (job j56xoje05); AI Hub's own advice: upload a torch.export program.
+        log(f"[{name}] exporting (torch.export) ...")
+        with torch.no_grad():
+            ep = torch.export.export(module, tuple(inputs), strict=False)
+        traced = os.path.join(OUT, "painter.pt2")
+        torch.export.save(ep, traced)
+    else:
+        log(f"[{name}] tracing ...")
+        with torch.no_grad():
+            traced = torch.jit.trace(module, tuple(inputs), strict=False, check_trace=False)
     log(f"[{name}] cloud compile (fp16, NPU) - can take 10-30 min ...")
     try:
         cj = hub.submit_compile_job(model=traced, device=device, name=f"aiampainter-sdxs-{name}",
@@ -132,18 +177,14 @@ def compile_one(hub, device, name, module, inputs, specs):
             " the app may need a runtime update. Tell Claude.")
         cj = hub.submit_compile_job(model=traced, device=device, name=f"aiampainter-sdxs-{name}",
                                     input_specs=specs, options=OPTIONS)
+    st = cj.wait()
+    if not st.success:
+        log(f"[{name}] COMPILE FAILED: {st.message}")
+        log(f"  details: {cj.url}")
+        sys.exit(1)
+    _save_job(name, cj.job_id)
     target = cj.get_target_model()
-    try:
-        log(f"[{name}] compiled with: {cj.options if hasattr(cj, 'options') else '?'}")
-    except Exception:
-        pass
-    if target is None:
-        log(f"[{name}] COMPILE FAILED - {cj.url}"); sys.exit(1)
-    pj = hub.submit_profile_job(model=target, device=device, name=f"aiampainter-sdxs-{name}-profile")
-    prof = pj.download_profile()
-    ms = prof["execution_summary"]["estimated_inference_time"] / 1000
-    log(f"[{name}] {ms:.1f} ms per run on {DEVICE_NAME}")
-    return target, ms
+    return target, _profile(hub, device, name, target)
 
 
 def main():
@@ -177,8 +218,17 @@ def main():
     fetch(te_target, os.path.join(OUT, "text_encoder"))
     fetch(p_target, os.path.join(OUT, "painter"))
     pipe.tokenizer.save_pretrained(os.path.join(OUT, "tokenizer_tmp"))
-    for f in ("vocab.json", "merges.txt"):
-        shutil.copy(os.path.join(OUT, "tokenizer_tmp", f), os.path.join(OUT, f))
+    tmp = os.path.join(OUT, "tokenizer_tmp")
+    if os.path.exists(os.path.join(tmp, "vocab.json")):
+        for f in ("vocab.json", "merges.txt"):
+            shutil.copy(os.path.join(tmp, f), os.path.join(OUT, f))
+    else:  # fast tokenizer saves only tokenizer.json: pull vocab + merges out of it
+        m = json.load(open(os.path.join(tmp, "tokenizer.json"), encoding="utf-8"))["model"]
+        json.dump(m["vocab"], open(os.path.join(OUT, "vocab.json"), "w", encoding="utf-8"), ensure_ascii=False)
+        with open(os.path.join(OUT, "merges.txt"), "w", encoding="utf-8") as fh:
+            fh.write("#version: 0.2\n")
+            for x in m["merges"]:
+                fh.write((x if isinstance(x, str) else " ".join(x)) + "\n")
     shutil.rmtree(os.path.join(OUT, "tokenizer_tmp"), ignore_errors=True)
     json.dump({
         "format": "aiampainter-sdxs-1",

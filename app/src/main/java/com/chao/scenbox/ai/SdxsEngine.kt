@@ -130,7 +130,7 @@ class SdxsEngine(private val context: Context) {
         val controlName = names.firstOrNull { it.contains("control", true) && !it.contains("scale", true) } ?: names[2]
         inputs[controlName] = tensor(e, painter, controlName, ctrl, longArrayOf(1, 512, 512, 3))
         val out = try {
-            painter.run(inputs).use { res -> (res[0] as OnnxTensor).floatBuffer.let { b -> FloatArray(b.remaining()) { b.get(it) } } }
+            painter.run(inputs).use { res -> readFloats(res[0] as OnnxTensor) }
         } finally {
             inputs.values.forEach { it.close() }
         }
@@ -146,9 +146,7 @@ class SdxsEngine(private val context: Context) {
         val name = s.inputNames.first()
         val t = OnnxTensor.createTensor(e, IntBuffer.wrap(tokens), longArrayOf(1, 77))
         return try {
-            s.run(mapOf(name to t)).use { res ->
-                (res[0] as OnnxTensor).floatBuffer.let { b -> FloatArray(b.remaining()) { b.get(it) } }
-            }
+            s.run(mapOf(name to t)).use { res -> readFloats(res[0] as OnnxTensor) }
         } finally {
             t.close()
         }
@@ -164,6 +162,17 @@ class SdxsEngine(private val context: Context) {
             OnnxTensor.createTensor(e, buf, shape, OnnxJavaType.FLOAT16)
         } else {
             OnnxTensor.createTensor(e, FloatBuffer.wrap(data), shape)
+        }
+    }
+
+    /** The compiled graphs output fp16 (checked 2026-12-10): convert ourselves, don't rely on ORT upcasting. */
+    private fun readFloats(t: OnnxTensor): FloatArray {
+        return if (t.info.type == OnnxJavaType.FLOAT16) {
+            val sb = t.byteBuffer.order(ByteOrder.nativeOrder()).asShortBuffer()
+            FloatArray(sb.remaining()) { Half.toFloat(sb.get(it)) }
+        } else {
+            val b = t.floatBuffer
+            FloatArray(b.remaining()) { b.get(it) }
         }
     }
 
