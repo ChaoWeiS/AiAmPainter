@@ -64,11 +64,21 @@ object ModelImporter {
         val modelsDir = ModelManager.modelsDir(context)
         val results = mutableListOf<ImportResult>()
         val childNames = root.listFiles().mapNotNull { it.name }.toSet()
+        // The live-preview models (sdxs_512 from the Legend's export
+        // script): the folder itself, or a parent holding it.
+        val sdxsId = ModelManager.SDXS_ID
+        if (root.name == sdxsId || "painter" in childNames) {
+            return listOf(copyBundle(context, root, File(modelsDir, sdxsId), sdxsId))
+        }
+        if (sdxsId in childNames && SD_ID !in childNames && CN_ID !in childNames) {
+            val child = root.listFiles().first { it.name == sdxsId }
+            return listOf(copyBundle(context, child, File(modelsDir, sdxsId), sdxsId))
+        }
         if (SD_ID in childNames || CN_ID in childNames) {
             // Parent folder containing one or both bundles.
             for (child in root.listFiles()) {
                 val name = child.name ?: continue
-                if (name == SD_ID || name == CN_ID) {
+                if (name == SD_ID || name == CN_ID || name == sdxsId) {
                     results += copyBundle(context, child, File(modelsDir, name), name)
                 }
             }

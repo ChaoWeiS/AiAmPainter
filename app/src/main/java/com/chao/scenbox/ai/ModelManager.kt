@@ -68,6 +68,21 @@ object ModelManager {
     fun modelsDir(context: Context): File =
         File(context.getExternalFilesDir(null), "models")
 
+    /** The one-step live-preview models (training/sdxs_export.py), see SdxsEngine. */
+    const val SDXS_ID = "sdxs_512"
+
+    fun sdxsDir(context: Context): File = File(modelsDir(context), SDXS_ID)
+
+    /** Both compiled parts present, each .onnx with a .bin somewhere next to it. */
+    fun sdxsPresent(context: Context): Boolean {
+        val dir = sdxsDir(context)
+        return listOf("text_encoder", "painter").all { part ->
+            val d = File(dir, part)
+            d.walkTopDown().any { it.isFile && it.extension == "onnx" } &&
+                d.walkTopDown().any { it.isFile && it.extension == "bin" }
+        }
+    }
+
     /** First candidate that exists in [dir], or null. */
     fun resolveFile(dir: File, candidates: List<String>): File? =
         candidates.map { File(dir, it) }.firstOrNull { it.exists() }

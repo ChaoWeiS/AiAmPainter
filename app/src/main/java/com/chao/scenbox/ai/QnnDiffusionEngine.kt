@@ -648,11 +648,9 @@ class QnnDiffusionEngine(
      * deliberately never unregistered while sessions may exist.
      */
     private fun ensureQnnPluginRegistered(env: OrtEnvironment) {
-        if (qnnPluginRegistered) return
-        val libraryPath = getQnnPluginEpLibraryPath()
-        env.registerExecutionProviderLibrary("QNNExecutionProvider", libraryPath)
-        qnnPluginRegistered = true
-        Log.i(TAG, "Registered QNN plugin EP library: $libraryPath")
+        // Shared with the live-preview engine (SdxsEngine): the plugin
+        // may only be registered once per process, whichever loads first.
+        QnnRuntime.ensureRegistered(env)
     }
 
     /**
@@ -806,12 +804,6 @@ class QnnDiffusionEngine(
         private const val TAG = "QnnDiffusion"
         private const val DEFAULT_SEED = 42L
         private const val CFG_SCALE = 7.5f
-
-        /** Guard for [ensureQnnPluginRegistered]: re-registering the
-         *  QNN plugin library throws, and the OrtEnvironment is a
-         *  process-wide singleton, so this lives on the companion. */
-        @Volatile
-        private var qnnPluginRegistered = false
     }
 }
 

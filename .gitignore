@@ -18,3 +18,4 @@ models-download/
 models/
 *.apk
 *.aab
+__pycache__/

@@ -1,15 +1,32 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+
 package com.chao.scenbox
 
 import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import com.chao.scenbox.ai.DiffusionEngine
 import com.chao.scenbox.ai.ModelManager
 import com.chao.scenbox.ai.QnnDiffusionEngine
+import com.chao.scenbox.ai.SdxsEngine
 import com.chao.scenbox.ai.StubDiffusionEngine
 import com.chao.scenbox.sketch.PenInput
+import com.chao.scenbox.ui.LayoutScreen
 import com.chao.scenbox.ui.SketchScreen
 
 /**
@@ -38,19 +55,34 @@ class MainActivity : ComponentActivity() {
         } else {
             StubDiffusionEngine()
         }
+        val sdxs = SdxsEngine(applicationContext)
         setContent {
             MaterialTheme {
-                // Main screen: Chao's original idea — drawing pad on the
-                // right, spoken labels, AI painting on the left. The 3D
-                // box editor (ui/EditorScreen.kt) is kept in the code but
-                // no longer shown.
-                SketchScreen(
-                    engine = engine,
-                    modelsPresent = modelsOk,
-                )
+                // Two modes: the 3D layout (shapes + names + camera, live
+                // one-step preview — the new main mode, 2026-12-10) and the
+                // colour-block painting pad (Chao's original idea).
+                var mode by remember { mutableStateOf(Mode.LAYOUT_3D) }
+                Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
+                    Row(modifier = Modifier.padding(horizontal = 8.dp)) {
+                        for (m in Mode.entries) {
+                            FilterChip(
+                                selected = mode == m,
+                                onClick = { mode = m },
+                                label = { Text(m.title) },
+                                modifier = Modifier.padding(end = 6.dp),
+                            )
+                        }
+                    }
+                    when (mode) {
+                        Mode.LAYOUT_3D -> LayoutScreen(engine = engine, modelsPresent = modelsOk, sdxs = sdxs)
+                        Mode.PAINT -> SketchScreen(engine = engine, modelsPresent = modelsOk)
+                    }
+                }
             }
         }
     }
+
+    private enum class Mode(val title: String) { LAYOUT_3D("3D layout"), PAINT("Colour painting") }
 
     /** Xiaomi pen gestures arrive as key events (see sketch/PenInput.kt).
      *  Only pen gesture codes are consumed; everything else (typing in
