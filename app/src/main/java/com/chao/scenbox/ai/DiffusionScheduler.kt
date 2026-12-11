@@ -183,6 +183,22 @@ class DiffusionScheduler(
         return FloatArray(sample.size) { i -> sample[i] + modelOutput[i] * dt }
     }
 
+    /**
+     * img2img start: [x0] (the encoded colour painting) noised to the level
+     * of step [startIndex], so denoising picks up from there. Same seeded
+     * noise as [createInitialLatents].
+     */
+    fun createImg2ImgLatents(x0: FloatArray, startIndex: Int, seed: Long): FloatArray {
+        val rng = Random(seed)
+        val sigma = sigmas[startIndex.coerceIn(0, timesteps.lastIndex)]
+        return if (schedulerKind == SchedulerKind.EULER_DISCRETE) {
+            FloatArray(x0.size) { i -> x0[i] + sigma * rng.nextGaussian().toFloat() }
+        } else {
+            val (alphaT, sigmaT) = sigmaToAlphaSigmaT(sigma)
+            FloatArray(x0.size) { i -> alphaT * x0[i] + sigmaT * rng.nextGaussian().toFloat() }
+        }
+    }
+
     /** Initial Gaussian latent noise of [size], seeded. */
     fun createInitialLatents(size: Int, seed: Long): FloatArray {
         val rng = Random(seed)

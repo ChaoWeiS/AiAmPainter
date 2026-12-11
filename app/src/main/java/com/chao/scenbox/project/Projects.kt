@@ -78,7 +78,7 @@ object Projects {
         val j = JSONObject()
         j.put("kind", Kind.PAINT.name).put("version", 1)
         j.put("style", s.style.name).put("follow", s.follow.name)
-        j.put("activeLayer", s.activeLayerId).put("blur", s.blur.toDouble())
+        j.put("activeLayer", s.activeLayerId).put("blur", s.blur.toDouble()).put("colourKeep", s.colourKeep.toDouble())
         s.focusLayerId?.let { j.put("focus", it) }
         j.put("colorNames", JSONObject().also { o -> s.colorNames.forEach { (c, n) -> o.put(c.toString(), n) } })
         j.put("layers", JSONArray().also { a ->
@@ -130,6 +130,7 @@ object Projects {
             activeLayerId = j.optLong("activeLayer", layers.last().id),
             focusLayerId = if (j.has("focus")) j.getLong("focus") else null,
             blur = j.optDouble("blur", 0.5).toFloat(),
+            colourKeep = j.optDouble("colourKeep", 0.5).toFloat(),
             nextId = (strokes.maxOfOrNull { it.id } ?: 0L) + 1,
             nextLayerId = layers.maxOf { it.id } + 1,
         )

@@ -257,7 +257,9 @@ class QnnDiffusionEngine(
                 val enc = runTextEncoder("a temple")
                 Log.i(TAG, "Text-encoder smoke test OK, embedding size=${enc.size}")
                 isReady = true
-                statusMessage = "AI ready — NPU generation enabled"
+                val colours = colourEncoder.load()
+                statusMessage = "AI ready — NPU generation enabled" +
+                    if (colours) " · colours on" else " · colours off (${colourEncoder.loadError})"
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load QNN engine", e)
                 diagnostics = collectDiagnostics(e)
@@ -268,7 +270,10 @@ class QnnDiffusionEngine(
         }
     }
 
+    private val colourEncoder = ColourEncoder(context)
+
     override fun release() {
+        colourEncoder.release()
         closeSessions()
         isReady = false
         statusMessage = "AI engine released"
@@ -309,10 +314,24 @@ class QnnDiffusionEngine(
         val latentElements = sp["unet"]?.get("in:latent")?.elementCount?.toInt()
             ?.takeIf { it > 0 } ?: (1 * 4 * 64 * 64)
         sched.setTimesteps(steps)
-        var latents = sched.createInitialLatents(latentElements, seed)
+        // img2img: start part-way down, from the colour painting.
+        val colourImage = request.colourImage
+        val startIndex = if (colourImage != null && request.colourKeep > 0f && colourEncoder.isReady) {
+            (steps * MAX_COLOUR_KEEP * request.colourKeep.coerceIn(0f, 1f)).roundToInt().coerceIn(0, steps - 2)
+        } else 0
+        var latents = if (startIndex > 0) {
+            val encoded = colourEncoder.encode(colourImage!!)
+            val latentShape = sp["unet"]?.get("in:latent")?.shape
+            val nhwc = latentShape != null && latentShape.size == 4 && latentShape[3] == 4L
+            val x0 = if (nhwc) ColourEncoder.toNhwc(encoded) else encoded
+            sched.createImg2ImgLatents(x0, startIndex, seed)
+        } else {
+            sched.createInitialLatents(latentElements, seed)
+        }
+        val roughAt = maxOf(roughSteps, startIndex + 1)
 
         var lastPreview: Bitmap? = null
-        for (i in 0 until steps) {
+        for (i in startIndex until steps) {
             ensureActive()
             val timestep = sched.timesteps[i]
             val modelInput = sched.scaleModelInput(latents, i)
@@ -338,7 +357,7 @@ class QnnDiffusionEngine(
             // DiffusionScheduler.lastDenoised), not the noisy latent.
             val previewLatents = if (done == steps) latents else (sched.lastDenoised ?: latents)
             when {
-                done == roughSteps -> {
+                done == roughAt -> {
                     lastPreview = runVae(sess, sp, previewLatents)
                     onProgress(GenerationProgress(GenerationStage.ROUGH, done, steps, "Rough sketch", lastPreview))
                 }
@@ -807,6 +826,9 @@ class QnnDiffusionEngine(
     }
 
     companion object {
+        /** At "keep my colours" 100%, skip this fraction of the steps (start from 40% noise). */
+        private const val MAX_COLOUR_KEEP = 0.6f
+
         private const val TAG = "QnnDiffusion"
         private const val DEFAULT_SEED = 42L
         private const val CFG_SCALE = 7.5f

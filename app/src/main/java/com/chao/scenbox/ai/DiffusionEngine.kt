@@ -41,6 +41,14 @@ data class GenerationRequest(
      */
     val controlStrength: Float = 0.7f,
     val controlEnd: Float = 0.6f,
+    /**
+     * img2img: the colour painting the AI starts from (512x512), and how
+     * much of it to keep (0 = start from pure noise as before, 1 = keep
+     * the colours as much as the engine allows). Needs the colour encoder
+     * (sdxs_512/encoder); without it the colours are ignored.
+     */
+    val colourImage: Bitmap? = null,
+    val colourKeep: Float = 0f,
 )
 
 data class GenerationProgress(

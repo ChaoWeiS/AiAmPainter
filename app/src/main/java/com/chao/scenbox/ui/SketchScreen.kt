@@ -656,6 +656,10 @@ private fun AiPanel(sketch: Sketch, prompt: String, onChange: (Sketch, Boolean) 
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         for (f in FollowLines.entries) FilterChip(sketch.follow == f, { onChange(sketch.withFollow(f), false) }, { Text(f.title) })
     }
+    SectionTitle("Keep my colours")
+    MiniSlider("Colours", sketch.colourKeep, { onChange(sketch.withColourKeep(it), true) }, width = 170,
+        valueText = if (sketch.colourKeep <= 0f) "Off" else "${(sketch.colourKeep * 100).toInt()}%")
+    Hint("Higher: the AI starts from your painted colours. Off: it only follows your lines and words.")
     SectionTitle("Depth of field")
     Hint(
         if (sketch.focusLayerId == null) "Tap the focus icon on a layer (Layers panel). Layers in front of it blur a lot, behind it a little."

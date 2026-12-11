@@ -223,7 +223,8 @@ object SketchConditioning {
         for (label in ordered) {
             val b = sketch.bounds(label.strokeIds) ?: continue
             val depth = if (layered) sketch.dominantLayer(label.strokeIds)?.let { depthPhrase(sketch, it.id) } else null
-            val phrase = "${label.text} ${positionPhrase(b)}" + (depth?.let { " $it" } ?: "")
+            val word = colourWord(label.color, label.text)
+            val phrase = (word?.let { "$it " } ?: "") + "${label.text} ${positionPhrase(b)}" + (depth?.let { " $it" } ?: "")
             val cost = ControlNetConditioning.estimateClipTokens(phrase) + 1
             if (used + cost > PROMPT_TOKEN_BUDGET) continue
             parts.add(phrase)
@@ -251,6 +252,59 @@ object SketchConditioning {
         negativePrompt = NEGATIVE_PROMPT,
         controlStrength = sketch.follow.strength,
         controlEnd = sketch.follow.end,
+        colourImage = if (sketch.colourKeep > 0f) renderColourStart(sketch) else null,
+        colourKeep = sketch.colourKeep,
+    )
+
+    /** Unpainted areas in the img2img start: neutral grey, so bare paper doesn't push the picture pale. */
+    private const val COLOUR_GROUND: Int = 0xFF808080.toInt()
+
+    /**
+     * What the AI starts from in img2img: the painting on neutral grey,
+     * softened (32 px squint) so it reads as colour areas, not brushwork.
+     */
+    fun renderColourStart(sketch: Sketch): Bitmap {
+        val flat = renderStrokes(sketch.visibleStrokes(), SIZE, COLOUR_GROUND)
+        val small = Bitmap.createScaledBitmap(flat, 48, 48, true)
+        return Bitmap.createScaledBitmap(small, SIZE, SIZE, true)
+    }
+
+    /**
+     * A plain word for a paint colour ("green", "dark blue"), so the
+     * sentence says "green grass" — or null if the name already has one,
+     * or the colour is the default ink.
+     */
+    internal fun colourWord(argb: Int, name: String): String? {
+        if ((argb or 0xFF000000.toInt()) == INK) return null
+        val lower = name.lowercase()
+        if (COLOUR_WORDS.any { Regex("\\b$it\\b").containsMatchIn(lower) }) return null
+        val hsv = FloatArray(3)
+        android.graphics.Color.colorToHSV(argb, hsv)
+        val (h, s, v) = Triple(hsv[0], hsv[1], hsv[2])
+        val base = when {
+            v < 0.2f -> return "black"
+            s < 0.15f -> return if (v > 0.85f) "white" else "grey"
+            (h < 45f || h >= 345f) && v < 0.6f && s > 0.3f -> "brown"
+            h < 15f || h >= 345f -> "red"
+            h < 40f -> "orange"
+            h < 65f -> "yellow"
+            h < 160f -> "green"
+            h < 190f -> "teal"
+            h < 255f -> "blue"
+            h < 290f -> "purple"
+            else -> "pink"
+        }
+        return when {
+            base == "brown" -> base
+            v < 0.45f -> "dark $base"
+            s < 0.45f && v > 0.75f -> "light $base"
+            else -> base
+        }
+    }
+
+    private val COLOUR_WORDS = listOf(
+        "red", "orange", "yellow", "golden", "gold", "green", "teal", "turquoise", "blue", "purple",
+        "violet", "pink", "brown", "black", "white", "grey", "gray", "silver",
     )
 
     /** Front layer = "in the foreground", back = "in the background", the rest "in the middle distance". */

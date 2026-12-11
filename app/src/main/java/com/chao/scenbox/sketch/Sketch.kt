@@ -114,6 +114,8 @@ data class Sketch(
     /** Depth of field: the layer in focus (null = everything sharp) and how strong the blur is (0..1). */
     val focusLayerId: Long? = null,
     val blur: Float = 0.5f,
+    /** img2img: how much of the painted colours the AI keeps (0 = lines and words only). */
+    val colourKeep: Float = 0.5f,
     private val nextId: Long = 1L,
     private val nextLayerId: Long = 2L,
 ) {
@@ -290,6 +292,7 @@ data class Sketch(
     fun toggleFocus(id: Long): Sketch = copy(focusLayerId = if (focusLayerId == id) null else id)
 
     fun withBlur(b: Float): Sketch = copy(blur = b.coerceIn(0f, 1f))
+    fun withColourKeep(k: Float): Sketch = copy(colourKeep = k.coerceIn(0f, 1f))
 
     fun withStyle(newStyle: SketchStyle): Sketch = copy(style = newStyle)
 
