@@ -17,6 +17,21 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Casino
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.HighQuality
+import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.TextButton
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -98,6 +113,8 @@ fun LayoutScreen(
     engine: DiffusionEngine,
     modelsPresent: Boolean,
     sdxs: SdxsEngine,
+    personas: @Composable RowScope.() -> Unit = {},
+    help: @Composable RowScope.() -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -244,281 +261,289 @@ fun LayoutScreen(
     val controlPreview = remember(layout) { LayoutRenderer.renderControl(layout) }
     val prompt = remember(layout) { LayoutPrompt.build(layout) }
 
-    Row(modifier = Modifier.fillMaxSize().padding(8.dp)) {
-        // ======================= LEFT: the AI's picture =======================
-        Column(modifier = Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-            val showFull = fullFresh && fullVersion == version && pipelineState.preview != null &&
-                pipelineState.stage != GenerationStage.ERROR && pipelineState.stage != GenerationStage.STOPPED
-            val shown: Bitmap = when {
-                showAiView -> controlPreview
-                showFull -> pipelineState.preview!!
-                liveImage != null -> liveImage!!
-                else -> controlPreview
-            }
-            Image(
-                bitmap = shown.asImageBitmap(),
-                contentDescription = "AI picture",
-                modifier = Modifier.fillMaxWidth().aspectRatio(1f).border(1.dp, Color.Gray),
-            )
-            Text(
-                when {
-                    showAiView -> "What the AI sees (hard = crisp lines, soft = blurred)"
-                    showFull -> "Full painting · step ${pipelineState.step}/${pipelineState.totalSteps}"
-                    liveImage != null -> "Live preview · ${sdxs.lastFrameMs} ms/frame" +
-                        if (sdxs.lastFrameMs > 0) " (~${1000 / sdxs.lastFrameMs} fps)" else ""
-                    else -> "No AI picture yet — showing what the AI will see."
-                },
-                fontSize = 13.sp,
-                modifier = Modifier.padding(top = 4.dp),
-            )
-            Text("Prompt: $prompt", fontSize = 12.sp, color = Color.Gray, modifier = Modifier.padding(top = 2.dp))
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) {
-                Switch(checked = showAiView, onCheckedChange = { showAiView = it })
-                Text(" AI view", modifier = Modifier.padding(end = 12.dp))
-                Switch(checked = autoFull, onCheckedChange = { autoFull = it }, enabled = engineReady)
-                Text(" Full painting when still")
-            }
-            Row(modifier = Modifier.padding(top = 4.dp)) {
-                OutlinedButton(onClick = { seed++; version++ }) { Text("New variation") }
-                Spacer(Modifier.width(6.dp))
-                Button(
-                    onClick = {
-                        val l = layout
-                        fullVersion = version
-                        fullFresh = false
-                        pipeline.requestFullDetail { LayoutPrompt.fullRequest(l, LayoutRenderer.renderControl(l)) }
-                    },
-                    enabled = engineReady && !pipeline.isGenerating,
-                ) { Text("Paint full now") }
-            }
-            Text("Follow the layout: ${"%.2f".format(controlScale)}", fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
-            Slider(value = controlScale, onValueChange = { controlScale = it; version++ }, valueRange = 0.3f..1.3f)
+    val sel = layout.byId(selectedId)
+    var dockOpen by remember { mutableStateOf(true) }
+    var dockTab by remember { mutableStateOf(0) }
+    fun addShape(s: Shape) { val (l, id) = layout.add(s); layout = l; version++; selectedId = id; dockOpen = true; dockTab = 0 }
 
-            // Status lines
-            Text(
-                when {
-                    sdxs.isReady -> liveError?.let { "Live preview error: $it" } ?: sdxs.statusMessage
-                    !sdxsPresent -> "Live preview models not installed — import the sdxs_512 folder."
-                    else -> sdxs.statusMessage
-                },
-                fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp),
-            )
-            Text(
-                when {
-                    !modelsPresentState -> "Full painter not installed (optional)."
-                    !engineReady -> "Full painter: ${activeEngine.statusMessage}"
-                    pipelineState.stage == GenerationStage.ERROR -> "Full painter failed: ${pipelineState.error}"
-                    else -> "Full painter ready"
-                },
-                fontSize = 12.sp,
-            )
-            if (!sdxsPresent || !modelsPresentState) {
-                Button(onClick = { pickLauncher.launch(null) }, enabled = !importing, modifier = Modifier.padding(top = 6.dp)) {
-                    Text(if (importing) "Importing…" else "Import models")
+    Column(Modifier.fillMaxSize()) {
+        // ===================== TOP BAR =====================
+        StudioTopBar(
+            personas = personas,
+            context = {
+                if (sel == null) {
+                    Text("Tap a shape to select it · drag empty space to orbit · two fingers to zoom / pan", fontSize = 13.sp)
+                } else {
+                    Text(sel.shape.title, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(sel.label.ifBlank { "unnamed" }, fontSize = 14.sp)
+                    FilterChip(!sel.soft, { edit { it.update(sel.id) { o -> o.copy(soft = false) } } }, { Text("Hard") })
+                    FilterChip(sel.soft, { edit { it.update(sel.id) { o -> o.copy(soft = true) } } }, { Text("Soft") })
+                    ToolIcon(Icons.Outlined.Mic, if (listening) "Stop listening" else "Say what it is (pen squeeze)", { onMic() }, selected = listening)
+                    voiceStatus?.let { Text(it, fontSize = 13.sp, color = Color(0xFF7E57C2)) }
                 }
-                Text("Pick the sdxs_512 folder (live preview), or the painter bundles.", fontSize = 12.sp)
+            },
+            end = {
+                ToolIcon(Icons.Outlined.Layers, if (dockOpen) "Hide panels" else "Show panels", { dockOpen = !dockOpen }, selected = dockOpen)
+                help()
+            },
+        )
+        Row(Modifier.weight(1f).fillMaxWidth()) {
+            // ===================== TOOL RAIL =====================
+            ToolRail {
+                ToolIcon(BoxIcon, "Add box", { addShape(Shape.BOX) })
+                ToolIcon(CylinderIcon, "Add cylinder", { addShape(Shape.CYLINDER) })
+                ToolIcon(SphereIcon, "Add sphere", { addShape(Shape.SPHERE) })
+                ToolIcon(ConeIcon, "Add cone", { addShape(Shape.CONE) })
+                ToolIcon(PyramidIcon, "Add pyramid", { addShape(Shape.PYRAMID) })
+                Spacer(Modifier.height(8.dp))
+                ToolIcon(Icons.Outlined.ContentCopy, "Duplicate shape", {
+                    sel?.let { val (l, id) = layout.duplicate(it.id); layout = l; version++; selectedId = id }
+                }, enabled = sel != null)
+                ToolIcon(Icons.Outlined.Delete, "Delete shape", { sel?.let { s -> edit { it.remove(s.id) }; selectedId = null } },
+                    enabled = sel != null, tint = Color(0xFFC62828))
+                Spacer(Modifier.height(8.dp))
+                ToolIcon(Icons.Outlined.Visibility, if (showAiView) "Show the painting" else "Show what the AI sees", { showAiView = !showAiView }, selected = showAiView)
+                ToolIcon(Icons.Outlined.Casino, "New variation", { seed++; version++ })
+                ToolIcon(Icons.Outlined.HighQuality, "Full painting now", {
+                    val l = layout
+                    fullVersion = version
+                    fullFresh = false
+                    pipeline.requestFullDetail { LayoutPrompt.fullRequest(l, LayoutRenderer.renderControl(l)) }
+                }, enabled = engineReady && !pipeline.isGenerating)
             }
-            importStatus?.let { Text(it, fontSize = 12.sp) }
-        }
 
-        Spacer(Modifier.width(8.dp))
-
-        // ======================= MIDDLE: the 3D view =======================
-        val layoutNow by rememberUpdatedState(layout)
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .aspectRatio(1f)
-                .border(1.dp, Color.Gray)
-                .background(Color(0xFFF4F1EA))
-                .pointerInput(Unit) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        val viewSize = size.width.toFloat()
-                        val l0 = layoutNow
-                        val proj0 = LayoutRenderer.Projector(l0.camera, viewSize)
-                        val hit = LayoutRenderer.hitTest(l0, proj0, down.position.x, down.position.y)
-                        if (hit != null) selectedId = hit
-                        val startObj = l0.byId(hit)
-                        val startPt = startObj?.let { proj0.pointOnPlane(down.position.x, down.position.y, it.base.y) }
-                        var prev = down.position
-                        var moved = false
-                        var multi = false
-                        var prevDist = 0f
-                        var prevCen = Offset.Zero
-                        while (true) {
-                            val ev = awaitPointerEvent()
-                            val pressed = ev.changes.filter { it.pressed }
-                            if (pressed.isEmpty()) break
-                            if (pressed.size >= 2) {
-                                val a = pressed[0].position
-                                val b = pressed[1].position
-                                val dist = (a - b).getDistance()
-                                val cen = (a + b) / 2f
-                                if (!multi) {
-                                    multi = true
-                                } else if (dist > 1f) {
-                                    val pan = cen - prevCen
-                                    edit { l ->
-                                        val cam = l.camera
-                                        val p = LayoutRenderer.Projector(cam, viewSize)
-                                        val k = cam.distance / p.focal
-                                        val r = p.groundRight
-                                        val fw = p.groundForward
-                                        val t = cam.target
-                                        l.copy(camera = cam.copy(
-                                            distance = (cam.distance * prevDist / dist).coerceIn(2f, 120f),
-                                            target = Vec3(
-                                                t.x - (r.x * pan.x - fw.x * pan.y) * k,
-                                                t.y,
-                                                t.z - (r.z * pan.x - fw.z * pan.y) * k,
-                                            ),
-                                        ))
-                                    }
-                                }
-                                prevDist = dist
-                                prevCen = cen
-                                moved = true
-                            } else if (!multi) {
-                                val p = pressed[0].position
-                                if ((p - down.position).getDistance() > 8f) moved = true
-                                if (moved) {
-                                    if (startObj != null && startPt != null) {
-                                        val cur = proj0.pointOnPlane(p.x, p.y, startObj.base.y)
-                                        if (cur != null) edit { l ->
-                                            l.update(startObj.id) { o ->
-                                                o.copy(base = Vec3(
-                                                    startObj.base.x + cur.x - startPt.x,
-                                                    o.base.y,
-                                                    startObj.base.z + cur.z - startPt.z,
+            // ===================== MAIN: 3D view + AI =====================
+            BoxWithConstraints(Modifier.weight(1f).fillMaxSize().padding(10.dp)) {
+                val side = minOf((maxWidth - 10.dp) / 2, maxHeight - 40.dp)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                val layoutNow by rememberUpdatedState(layout)
+                Box(
+                    modifier = Modifier
+                        .size(side)
+                        .studioFrame()
+                        .background(Color(0xFFF4F1EA))
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val viewSize = size.width.toFloat()
+                                val l0 = layoutNow
+                                val proj0 = LayoutRenderer.Projector(l0.camera, viewSize)
+                                val hit = LayoutRenderer.hitTest(l0, proj0, down.position.x, down.position.y)
+                                if (hit != null) selectedId = hit
+                                val startObj = l0.byId(hit)
+                                val startPt = startObj?.let { proj0.pointOnPlane(down.position.x, down.position.y, it.base.y) }
+                                var prev = down.position
+                                var moved = false
+                                var multi = false
+                                var prevDist = 0f
+                                var prevCen = Offset.Zero
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    val pressed = ev.changes.filter { it.pressed }
+                                    if (pressed.isEmpty()) break
+                                    if (pressed.size >= 2) {
+                                        val a = pressed[0].position
+                                        val b = pressed[1].position
+                                        val dist = (a - b).getDistance()
+                                        val cen = (a + b) / 2f
+                                        if (!multi) {
+                                            multi = true
+                                        } else if (dist > 1f) {
+                                            val pan = cen - prevCen
+                                            edit { l ->
+                                                val cam = l.camera
+                                                val p = LayoutRenderer.Projector(cam, viewSize)
+                                                val k = cam.distance / p.focal
+                                                val r = p.groundRight
+                                                val fw = p.groundForward
+                                                val t = cam.target
+                                                l.copy(camera = cam.copy(
+                                                    distance = (cam.distance * prevDist / dist).coerceIn(2f, 120f),
+                                                    target = Vec3(
+                                                        t.x - (r.x * pan.x - fw.x * pan.y) * k,
+                                                        t.y,
+                                                        t.z - (r.z * pan.x - fw.z * pan.y) * k,
+                                                    ),
                                                 ))
                                             }
                                         }
-                                    } else {
-                                        val d = p - prev
-                                        edit { l ->
-                                            l.copy(camera = l.camera.copy(
-                                                azimuthDeg = l.camera.azimuthDeg - d.x * 0.3f,
-                                                elevationDeg = (l.camera.elevationDeg + d.y * 0.2f).coerceIn(-5f, 85f),
-                                            ))
+                                        prevDist = dist
+                                        prevCen = cen
+                                        moved = true
+                                    } else if (!multi) {
+                                        val p = pressed[0].position
+                                        if ((p - down.position).getDistance() > 8f) moved = true
+                                        if (moved) {
+                                            if (startObj != null && startPt != null) {
+                                                val cur = proj0.pointOnPlane(p.x, p.y, startObj.base.y)
+                                                if (cur != null) edit { l ->
+                                                    l.update(startObj.id) { o ->
+                                                        o.copy(base = Vec3(
+                                                            startObj.base.x + cur.x - startPt.x,
+                                                            o.base.y,
+                                                            startObj.base.z + cur.z - startPt.z,
+                                                        ))
+                                                    }
+                                                }
+                                            } else {
+                                                val d = p - prev
+                                                edit { l ->
+                                                    l.copy(camera = l.camera.copy(
+                                                        azimuthDeg = l.camera.azimuthDeg - d.x * 0.3f,
+                                                        elevationDeg = (l.camera.elevationDeg + d.y * 0.2f).coerceIn(-5f, 85f),
+                                                    ))
+                                                }
+                                            }
                                         }
+                                        prev = p
                                     }
+                                    ev.changes.forEach { it.consume() }
                                 }
-                                prev = p
+                                if (!moved && hit == null) selectedId = null
                             }
-                            ev.changes.forEach { it.consume() }
+                        },
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val proj = LayoutRenderer.Projector(layout.camera, size.width)
+                        // Ground grid
+                        val pts = FloatArray(4)
+                        for (i in -20..20 step 2) {
+                            val a = proj.project(i.toFloat(), 0f, -20f, pts, 0)
+                            val b = proj.project(i.toFloat(), 0f, 20f, pts, 2)
+                            if (a > 0 && b > 0) drawLine(Color(0x22000000), Offset(pts[0], pts[1]), Offset(pts[2], pts[3]))
+                            val c = proj.project(-20f, 0f, i.toFloat(), pts, 0)
+                            val d = proj.project(20f, 0f, i.toFloat(), pts, 2)
+                            if (c > 0 && d > 0) drawLine(Color(0x22000000), Offset(pts[0], pts[1]), Offset(pts[2], pts[3]))
                         }
-                        if (!moved && hit == null) selectedId = null
+                        for (f in LayoutRenderer.faces(layout, proj)) {
+                            val o = layout.objects[f.objIndex]
+                            val path = Path().apply {
+                                moveTo(f.pts[0], f.pts[1])
+                                for (k in 2 until f.pts.size step 2) lineTo(f.pts[k], f.pts[k + 1])
+                                close()
+                            }
+                            val base = objectColor(o.id, o.soft)
+                            drawPath(path, Color(base.red * f.shade, base.green * f.shade, base.blue * f.shade))
+                            if (o.id == selectedId) {
+                                drawPath(path, Color(0xFFFFB300), style = Stroke(width = 2f))
+                            } else if (!o.soft && o.shape == Shape.BOX) {
+                                drawPath(path, Color(0x66000000), style = Stroke(width = 1f))
+                            }
+                        }
                     }
-                },
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val proj = LayoutRenderer.Projector(layout.camera, size.width)
-                // Ground grid
-                val pts = FloatArray(4)
-                for (i in -20..20 step 2) {
-                    val a = proj.project(i.toFloat(), 0f, -20f, pts, 0)
-                    val b = proj.project(i.toFloat(), 0f, 20f, pts, 2)
-                    if (a > 0 && b > 0) drawLine(Color(0x22000000), Offset(pts[0], pts[1]), Offset(pts[2], pts[3]))
-                    val c = proj.project(-20f, 0f, i.toFloat(), pts, 0)
-                    val d = proj.project(20f, 0f, i.toFloat(), pts, 2)
-                    if (c > 0 && d > 0) drawLine(Color(0x22000000), Offset(pts[0], pts[1]), Offset(pts[2], pts[3]))
-                }
-                for (f in LayoutRenderer.faces(layout, proj)) {
-                    val o = layout.objects[f.objIndex]
-                    val path = Path().apply {
-                        moveTo(f.pts[0], f.pts[1])
-                        for (k in 2 until f.pts.size step 2) lineTo(f.pts[k], f.pts[k + 1])
-                        close()
-                    }
-                    val base = objectColor(o.id, o.soft)
-                    drawPath(path, Color(base.red * f.shade, base.green * f.shade, base.blue * f.shade))
-                    if (o.id == selectedId) {
-                        drawPath(path, Color(0xFFFFB300), style = Stroke(width = 2f))
-                    } else if (!o.soft && o.shape == Shape.BOX) {
-                        drawPath(path, Color(0x66000000), style = Stroke(width = 1f))
-                    }
-                }
-            }
-            Text(
-                "Drag a shape to move it · drag empty space to orbit · two fingers to zoom/pan",
-                fontSize = 11.sp, color = Color.DarkGray,
-                modifier = Modifier.align(Alignment.BottomCenter).padding(4.dp),
-            )
-        }
-
-        Spacer(Modifier.width(8.dp))
-
-        // ======================= RIGHT: tools =======================
-        Column(modifier = Modifier.width(300.dp).verticalScroll(rememberScrollState())) {
-            Text("Add a shape", fontSize = 14.sp)
-            Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                for (s in Shape.entries) {
-                    OutlinedButton(
-                        onClick = { val (l, id) = layout.add(s); layout = l; version++; selectedId = id },
-                        modifier = Modifier.padding(end = 4.dp),
-                    ) { Text(s.title, fontSize = 12.sp) }
-                }
-            }
-            Row {
-                TextButtonSmall("Starter temple") { edit { Layout.starterTemple().copy(style = it.style) }; selectedId = null }
-                TextButtonSmall("Clear all") { edit { it.copy(objects = emptyList()) }; selectedId = null }
-            }
-
-            val sel = layout.byId(selectedId)
-            if (sel == null) {
-                Text(
-                    "Tap a shape to select it. Name each shape (\"toyota camry\", \"pine tree\") — " +
-                        "the names go into the prompt with where they sit in the picture.",
-                    fontSize = 12.sp, color = Color.Gray, modifier = Modifier.padding(vertical = 8.dp),
-                )
-            } else {
-                Text("Selected: ${sel.shape.title}", fontSize = 14.sp, modifier = Modifier.padding(top = 8.dp))
-                OutlinedTextField(
-                    value = sel.label,
-                    onValueChange = { v -> edit { it.update(sel.id) { o -> o.copy(label = v) } } },
-                    label = { Text("What is it?") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Button(
-                        onClick = { onMic() },
-                        colors = if (listening) ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F)) else ButtonDefaults.buttonColors(),
-                    ) { Text(if (listening) "Stop" else "🎤 Say it") }
-                    voiceStatus?.let { Text("  $it", fontSize = 12.sp) }
-                }
-                Row(modifier = Modifier.padding(top = 4.dp)) {
-                    FilterChip(selected = !sel.soft, onClick = { edit { it.update(sel.id) { o -> o.copy(soft = false) } } },
-                        label = { Text("Hard (buildings)") })
-                    Spacer(Modifier.width(4.dp))
-                    FilterChip(selected = sel.soft, onClick = { edit { it.update(sel.id) { o -> o.copy(soft = true) } } },
-                        label = { Text("Soft (nature)") })
-                }
-                SizeSlider("Width", sel.size.x, 0.1f..20f) { v -> edit { it.update(sel.id) { o -> o.copy(size = Vec3(v, o.size.y, o.size.z)) } } }
-                SizeSlider("Height", sel.size.y, 0.1f..20f) { v -> edit { it.update(sel.id) { o -> o.copy(size = Vec3(o.size.x, v, o.size.z)) } } }
-                SizeSlider("Depth", sel.size.z, 0.1f..20f) { v -> edit { it.update(sel.id) { o -> o.copy(size = Vec3(o.size.x, o.size.y, v)) } } }
-                SizeSlider("Lift", sel.base.y, -3f..20f) { v -> edit { it.update(sel.id) { o -> o.copy(base = Vec3(o.base.x, v, o.base.z)) } } }
-                SizeSlider("Turn", sel.yaw, -180f..180f) { v -> edit { it.update(sel.id) { o -> o.copy(yaw = v) } } }
-                SizeSlider("Tilt", sel.roll, -45f..45f) { v -> edit { it.update(sel.id) { o -> o.copy(roll = v) } } }
-                Row {
-                    OutlinedButton(onClick = {
-                        val (l, id) = layout.duplicate(sel.id); layout = l; version++; selectedId = id
-                    }) { Text("Duplicate") }
-                    Spacer(Modifier.width(6.dp))
-                    OutlinedButton(onClick = { edit { it.remove(sel.id) }; selectedId = null }) { Text("Delete") }
-                }
-            }
-
-            Text("Style", fontSize = 14.sp, modifier = Modifier.padding(top = 10.dp))
-            Column {
-                for (st in SketchStyle.entries) {
-                    FilterChip(
-                        selected = layout.style == st,
-                        onClick = { edit { it.copy(style = st) } },
-                        label = { Text(st.title) },
-                        modifier = Modifier.height(32.dp),
+                    Text(
+                        "Drag a shape to move it · drag empty space to orbit · two fingers to zoom/pan",
+                        fontSize = 11.sp, color = Color.DarkGray,
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(4.dp),
                     )
+                }
+
+                    Column {
+                        val showFull = fullFresh && fullVersion == version && pipelineState.preview != null &&
+                            pipelineState.stage != GenerationStage.ERROR && pipelineState.stage != GenerationStage.STOPPED
+                        val shown: Bitmap = when {
+                            showAiView -> controlPreview
+                            showFull -> pipelineState.preview!!
+                            liveImage != null -> liveImage!!
+                            else -> controlPreview
+                        }
+                        Image(shown.asImageBitmap(), "AI picture", Modifier.size(side).studioFrame())
+                        Text(
+                            when {
+                                showAiView -> "What the AI sees (hard = crisp lines, soft = blurred)"
+                                showFull -> "Full painting · step ${pipelineState.step}/${pipelineState.totalSteps}"
+                                liveImage != null -> "Live · ${sdxs.lastFrameMs} ms/frame" +
+                                    if (sdxs.lastFrameMs > 0) " (~${1000 / sdxs.lastFrameMs} fps)" else ""
+                                !sdxsPresent -> "Live preview not installed — Setup panel"
+                                else -> sdxs.statusMessage
+                            },
+                            fontSize = 12.sp, maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.width(side).padding(top = 4.dp),
+                        )
+                    }
+                }
+            }
+
+            // ===================== DOCK =====================
+            if (dockOpen) {
+                StudioDock(
+                    tabs = listOf(
+                        BoxIcon to "Shape",
+                        Icons.Outlined.AutoAwesome to "AI",
+                        Icons.Outlined.Settings to "Setup",
+                    ),
+                    selected = dockTab,
+                    onSelect = { dockTab = it },
+                ) {
+                    when (dockTab) {
+                        0 -> if (sel == null) {
+                            SectionTitle("Shape")
+                            Hint("Add a shape from the left, or tap one in the 3D view. Name each one (\"toyota camry\", \"pine tree\") — the names go into the prompt with where they sit.")
+                            Row {
+                                TextButton({ edit { Layout.starterTemple().copy(style = it.style) }; selectedId = null }) { Text("Starter temple") }
+                                TextButton({ edit { it.copy(objects = emptyList()) }; selectedId = null }) { Text("Clear all", color = Color(0xFFC62828)) }
+                            }
+                        } else {
+                            SectionTitle(sel.shape.title)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    value = sel.label,
+                                    onValueChange = { v -> edit { it.update(sel.id) { o -> o.copy(label = v) } } },
+                                    placeholder = { Text("what is it?") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                ToolIcon(Icons.Outlined.Mic, "Say it", { onMic() }, selected = listening)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FilterChip(!sel.soft, { edit { it.update(sel.id) { o -> o.copy(soft = false) } } }, { Text("Hard: buildings") })
+                                FilterChip(sel.soft, { edit { it.update(sel.id) { o -> o.copy(soft = true) } } }, { Text("Soft: nature") })
+                            }
+                            MiniSlider("Width", sel.size.x, { v -> edit { it.update(sel.id) { o -> o.copy(size = Vec3(v, o.size.y, o.size.z)) } } }, 0.1f..20f, 150, "%.1f".format(sel.size.x))
+                            MiniSlider("Height", sel.size.y, { v -> edit { it.update(sel.id) { o -> o.copy(size = Vec3(o.size.x, v, o.size.z)) } } }, 0.1f..20f, 150, "%.1f".format(sel.size.y))
+                            MiniSlider("Depth", sel.size.z, { v -> edit { it.update(sel.id) { o -> o.copy(size = Vec3(o.size.x, o.size.y, v)) } } }, 0.1f..20f, 150, "%.1f".format(sel.size.z))
+                            MiniSlider("Lift", sel.base.y, { v -> edit { it.update(sel.id) { o -> o.copy(base = Vec3(o.base.x, v, o.base.z)) } } }, -3f..20f, 150, "%.1f".format(sel.base.y))
+                            MiniSlider("Turn", sel.yaw, { v -> edit { it.update(sel.id) { o -> o.copy(yaw = v) } } }, -180f..180f, 150, "${sel.yaw.toInt()}°")
+                            MiniSlider("Tilt", sel.roll, { v -> edit { it.update(sel.id) { o -> o.copy(roll = v) } } }, -45f..45f, 150, "${sel.roll.toInt()}°")
+                        }
+                        1 -> {
+                            SectionTitle("Style")
+                            for (pair in SketchStyle.entries.chunked(2)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    for (st in pair) FilterChip(layout.style == st, { edit { it.copy(style = st) } }, { Text(st.title) })
+                                }
+                            }
+                            MiniSlider("Follow the layout", controlScale, { controlScale = it; version++ }, 0.3f..1.3f, 120, "%.2f".format(controlScale))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Switch(checked = autoFull, onCheckedChange = { autoFull = it }, enabled = engineReady)
+                                Text("  Full painting when I stop", fontSize = 13.sp)
+                            }
+                            SectionTitle("What the AI is told")
+                            Hint(prompt)
+                        }
+                        else -> {
+                            SectionTitle("Live preview (one-step)")
+                            Hint(
+                                when {
+                                    sdxs.isReady -> liveError?.let { "Error: $it" } ?: sdxs.statusMessage
+                                    !sdxsPresent -> "Not installed — import the sdxs_512 folder."
+                                    else -> sdxs.statusMessage
+                                },
+                            )
+                            SectionTitle("Full painter")
+                            Hint(
+                                when {
+                                    !modelsPresentState -> "Not installed (optional)."
+                                    !engineReady -> activeEngine.statusMessage
+                                    pipelineState.stage == GenerationStage.ERROR -> "Failed: ${pipelineState.error}"
+                                    else -> "Ready"
+                                },
+                            )
+                            Button({ pickLauncher.launch(null) }, enabled = !importing) { Text(if (importing) "Importing…" else "Import models") }
+                            Hint("Pick the sdxs_512 folder (live preview), or the painter bundles.")
+                            importStatus?.let { Hint(it) }
+                        }
+                    }
                 }
             }
         }

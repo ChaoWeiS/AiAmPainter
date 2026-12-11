@@ -7,13 +7,21 @@ import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.outlined.Brush
+import androidx.compose.material.icons.outlined.ViewInAr
+import androidx.compose.material3.Surface
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -27,6 +35,8 @@ import com.chao.scenbox.ai.SdxsEngine
 import com.chao.scenbox.ai.StubDiffusionEngine
 import com.chao.scenbox.sketch.PenInput
 import com.chao.scenbox.ui.LayoutScreen
+import com.chao.scenbox.ui.LocalShowLabels
+import com.chao.scenbox.ui.ToolIcon
 import com.chao.scenbox.ui.SketchScreen
 
 /**
@@ -57,25 +67,28 @@ class MainActivity : ComponentActivity() {
         }
         val sdxs = SdxsEngine(applicationContext)
         setContent {
-            MaterialTheme {
-                // Two modes: the 3D layout (shapes + names + camera, live
-                // one-step preview — the new main mode, 2026-12-10) and the
-                // colour-block painting pad (Chao's original idea).
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+                // Two personas, Affinity-style: 3D layout (shapes + names +
+                // camera, live one-step preview) and Paint (colour blocks in
+                // layers). "?" shows every icon's name for a while.
                 var mode by remember { mutableStateOf(Mode.LAYOUT_3D) }
-                Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
-                    Row(modifier = Modifier.padding(horizontal = 8.dp)) {
-                        for (m in Mode.entries) {
-                            FilterChip(
-                                selected = mode == m,
-                                onClick = { mode = m },
-                                label = { Text(m.title) },
-                                modifier = Modifier.padding(end = 6.dp),
-                            )
+                var showLabels by remember { mutableStateOf(false) }
+                val personas: @Composable RowScope.() -> Unit = {
+                    ToolIcon(Icons.Outlined.ViewInAr, "3D layout", { mode = Mode.LAYOUT_3D }, selected = mode == Mode.LAYOUT_3D)
+                    ToolIcon(Icons.Outlined.Brush, "Paint", { mode = Mode.PAINT }, selected = mode == Mode.PAINT)
+                }
+                val help: @Composable RowScope.() -> Unit = {
+                    ToolIcon(Icons.AutoMirrored.Outlined.HelpOutline, if (showLabels) "Hide icon names" else "Show icon names",
+                        { showLabels = !showLabels }, selected = showLabels)
+                }
+                Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
+                    CompositionLocalProvider(LocalShowLabels provides showLabels) {
+                        Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
+                            when (mode) {
+                                Mode.LAYOUT_3D -> LayoutScreen(engine = engine, modelsPresent = modelsOk, sdxs = sdxs, personas = personas, help = help)
+                                Mode.PAINT -> SketchScreen(engine = engine, modelsPresent = modelsOk, personas = personas, help = help)
+                            }
                         }
-                    }
-                    when (mode) {
-                        Mode.LAYOUT_3D -> LayoutScreen(engine = engine, modelsPresent = modelsOk, sdxs = sdxs)
-                        Mode.PAINT -> SketchScreen(engine = engine, modelsPresent = modelsOk)
                     }
                 }
             }
