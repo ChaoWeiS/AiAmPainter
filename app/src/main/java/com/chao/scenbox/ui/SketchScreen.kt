@@ -40,6 +40,9 @@ import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Brush
 import androidx.compose.material.icons.outlined.CenterFocusStrong
 import androidx.compose.material.icons.outlined.CenterFocusWeak
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Image as ImageIcon
+import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.HighQuality
@@ -61,7 +64,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.unit.IntOffset
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import com.chao.scenbox.ai.StubDiffusionEngine
+import com.chao.scenbox.project.Projects
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -173,6 +182,20 @@ fun SketchScreen(
         if (modelsPresentState && !activeEngine.isReady) activeEngine.load()
     }
     val engineReady = activeEngine.isReady
+    /** After a rescan / new pick in Setup → Models: rebuild the engine on the chosen folders. */
+    fun reloadModels() {
+        ModelManager.scan(context, force = true)
+        runCatching { activeEngine.release() }
+        modelsPresentState = ModelManager.allPresent(context)
+        activeEngine = if (modelsPresentState) QnnDiffusionEngine(context.applicationContext) else StubDiffusionEngine()
+    }
+    // Coming back from the "All files access" settings page: look again.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        if (!modelsPresentState && ModelManager.hasAllFilesAccess()) {
+            ModelManager.scan(context, force = true)
+            if (ModelManager.allPresent(context)) reloadModels()
+        }
+    }
     // Focus, blur and the selected layer don't change what the AI paints (depth of
     // field is applied afterwards), so they don't restart it.
     val paintKey = sketch.copy(focusLayerId = null, blur = 0f, activeLayerId = 0L)
@@ -221,6 +244,17 @@ fun SketchScreen(
     }
     var dockOpen by remember { mutableStateOf(true) }
     var dockTab by remember { mutableStateOf(0) }
+    var dockWidth by remember { mutableStateOf(300.dp) }
+    // Floating AI window (position in px inside the workspace; null = top-right default).
+    var aiOffset by remember { mutableStateOf<IntOffset?>(null) }
+    var aiSide by remember { mutableStateOf(380.dp) }
+    var aiFolded by remember { mutableStateOf(false) }
+    // Projects
+    var projectName by remember { mutableStateOf<String?>(null) }
+    var showSave by remember { mutableStateOf(false) }
+    var showOpen by remember { mutableStateOf(false) }
+    var toast by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(toast) { if (toast != null) { delay(2500); toast = null } }
 
     // ---- voice names ----
     val voice = remember { VoiceLabeler(context.applicationContext) }
@@ -236,21 +270,46 @@ fun SketchScreen(
         voiceStatus = "This colour = \"$clean\""
         if (next != null) currentColor = next
     }
-    fun startListening() {
-        heard = ""; listening = true; voiceStatus = null
+    // "Listen while I draw": the mic opens when you start painting an
+    // unnamed colour and closes ~5 s after your last stroke if nothing was said.
+    var autoListening by remember { mutableStateOf(false) }
+    var drawingNow by remember { mutableStateOf(false) }
+    var lastStrokeAt by remember { mutableLongStateOf(0L) }
+    fun startListening(auto: Boolean = false) {
+        heard = ""; listening = true; voiceStatus = null; autoListening = auto
         voice.listen(
             onPartial = { heard = it },
-            onResult = { text -> listening = false; heard = text; applyLabel(text) },
-            onError = { msg -> listening = false; voiceStatus = msg },
+            onResult = { text -> listening = false; autoListening = false; heard = text; applyLabel(text) },
+            onError = { msg ->
+                listening = false
+                // The recogniser gives up after a few silent seconds; while you're
+                // still drawing (or just stopped), quietly open it again.
+                val recent = drawingNow || SystemClock.uptimeMillis() - lastStrokeAt < AUTO_LISTEN_GRACE_MS
+                if (autoListening && recent) startListening(auto = true) else { autoListening = false; if (!autoListening) voiceStatus = msg.takeIf { !auto } }
+            },
         )
     }
+    LaunchedEffect(listening, autoListening) {
+        while (listening && autoListening) {
+            delay(400)
+            if (!drawingNow && heard.isBlank() && SystemClock.uptimeMillis() - lastStrokeAt > AUTO_LISTEN_GRACE_MS) {
+                voice.stop(); listening = false; autoListening = false
+            }
+        }
+    }
+    fun onStrokeStart() {
+        drawingNow = true
+        if (AppSettings.listenWhileDrawing && !listening && tool == PaintTool.PEN && sketch.nameOf(currentColor) == null &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) startListening(auto = true)
+    }
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startListening() else voiceStatus = "Microphone permission denied — type the name instead."
+        if (granted) startListening(auto = false) else voiceStatus = "Microphone permission denied — type the name instead."
     }
     fun onMicTapped() {
         if (listening) { voice.stop(); listening = false; return }
         val ok = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (ok) startListening() else micPermission.launch(Manifest.permission.RECORD_AUDIO)
+        if (ok) startListening(auto = false) else micPermission.launch(Manifest.permission.RECORD_AUDIO)
     }
     LaunchedEffect(Unit) {
         PenInput.gestures.collect { g ->
@@ -269,7 +328,7 @@ fun SketchScreen(
     val canGenerate = modelsPresentState && engineReady && !sketch.isEmpty
 
     // View zoom / pan of the canvas (two fingers); reset with the button.
-    var viewScale by remember { mutableStateOf(1f) }
+    var viewScale by remember { mutableStateOf(1f) }  // 1 = paper fits the workspace
     var viewOffset by remember { mutableStateOf(Offset.Zero) }
 
     Column(Modifier.fillMaxSize()) {
@@ -299,6 +358,17 @@ fun SketchScreen(
                 }
             },
             end = {
+                ToolIcon(Icons.Outlined.Save, "Save", { showSave = true })
+                ToolIcon(Icons.Outlined.FolderOpen, "Open", { showOpen = true })
+                ToolIcon(ImageIcon, "Export the AI picture to the gallery", {
+                    val img = pipelineState.preview
+                    if (img == null) toast = "Nothing painted yet"
+                    else {
+                        val out = if (sketch.focusLayerId != null) DepthOfField.apply(img, sketch) else img
+                        toast = if (Projects.exportToGallery(context, projectName ?: Projects.defaultName(Projects.Kind.PAINT), out))
+                            "Saved to Pictures/AiAmPainter" else "Couldn't save the picture"
+                    }
+                })
                 ToolIcon(Icons.AutoMirrored.Outlined.Undo, "Undo (two-finger tap)", ::undo, enabled = undoStack.isNotEmpty())
                 ToolIcon(Icons.AutoMirrored.Outlined.Redo, "Redo (three-finger tap)", ::redo, enabled = redoStack.isNotEmpty())
                 ToolIcon(Icons.Outlined.Layers, if (dockOpen) "Hide panels" else "Show panels", { dockOpen = !dockOpen }, selected = dockOpen)
@@ -328,71 +398,76 @@ fun SketchScreen(
                 ToolIcon(Icons.Outlined.ZoomOutMap, "Reset zoom", { viewScale = 1f; viewOffset = Offset.Zero }, enabled = viewScale != 1f || viewOffset != Offset.Zero)
             }
 
-            // ===================== MAIN: canvas + AI =====================
-            BoxWithConstraints(Modifier.weight(1f).fillMaxSize().padding(10.dp)) {
-                val side = minOf((maxWidth - 10.dp) / 2, maxHeight - 40.dp)
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Column {
-                        SketchCanvas(
-                            sketch = sketch,
-                            tool = tool,
-                            brush = brush,
-                            color = currentColor,
-                            viewScale = viewScale,
-                            viewOffset = viewOffset,
-                            brushFlashAt = brushFlashAt,
-                            onView = { s, o -> viewScale = s; viewOffset = o },
-                            onStroke = { pts, erase ->
-                                edit(
-                                    if (erase) sketch.eraseAlong(pts, maxOf(ERASER_RADIUS, brush / 2f))
-                                    else sketch.addStroke(pts, brush, currentColor),
-                                )
-                            },
-                            onTransform = { dx, dy, f -> edit(sketch.transformActive(dx, dy, f), coalesce = true) },
-                            onUndo = ::undo,
-                            onRedo = ::redo,
-                            modifier = Modifier.size(side),
+            // ===================== MAIN: the workspace =====================
+            // The canvas sits on a grey pasteboard filling the whole main area;
+            // pinch / two fingers / hold space to zoom and pan. The AI picture
+            // floats on top: drag its title bar, resize from the corner, fold it.
+            BoxWithConstraints(Modifier.weight(1f).fillMaxSize().background(WorkspaceColor)) {
+                val density = androidx.compose.ui.platform.LocalDensity.current
+                SketchCanvas(
+                    sketch = sketch,
+                    tool = tool,
+                    brush = brush,
+                    color = currentColor,
+                    viewScale = viewScale,
+                    viewOffset = viewOffset,
+                    brushFlashAt = brushFlashAt,
+                    onView = { sc, o -> viewScale = sc; viewOffset = o },
+                    onStrokeStart = ::onStrokeStart,
+                    onStroke = { pts, erase ->
+                        drawingNow = false
+                        lastStrokeAt = SystemClock.uptimeMillis()
+                        edit(
+                            if (erase) sketch.eraseAlong(pts, maxOf(ERASER_RADIUS, brush / 2f))
+                            else sketch.addStroke(pts, brush, currentColor),
                         )
-                        // The colour key, one line.
-                        val key = sketch.labels.joinToString(" · ") { it.text }
-                        Text(
-                            if (key.isBlank()) "Paint big colour blocks, then name each colour (mic or Colours panel)." else key,
-                            fontSize = 12.sp, maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.width(side).padding(top = 4.dp),
-                        )
-                    }
-                    Column {
-                        val rawPainting = pipelineState.preview
-                        val painting by produceState<Bitmap?>(rawPainting, rawPainting, sketch.focusLayerId, sketch.blur, sketch.layers, sketch.strokes) {
-                            val img = rawPainting
-                            value = if (img == null || sketch.focusLayerId == null) img else {
-                                val s = sketch
-                                withContext(Dispatchers.Default) { DepthOfField.apply(img, s) }
-                            }
-                        }
-                        Image(
-                            bitmap = (painting ?: hintPreview).asImageBitmap(),
-                            contentDescription = "AI painting",
-                            modifier = Modifier.size(side).studioFrame(),
-                        )
-                        Text(
-                            when {
-                                !modelsPresentState -> "Painter models not installed — Setup panel (⚙)."
-                                !engineReady -> activeEngine.statusMessage
-                                pipelineState.stage == GenerationStage.ERROR -> "Failed: ${pipelineState.error}"
-                                painting == null -> "Waiting for paint… (this is how the AI squints at it)"
-                                else -> "${pipelineState.stageLabel} · step ${pipelineState.step}/${pipelineState.totalSteps}"
-                            },
-                            fontSize = 12.sp, maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.width(side).padding(top = 4.dp),
-                        )
+                    },
+                    onTransform = { dx, dy, f -> edit(sketch.transformActive(dx, dy, f), coalesce = true) },
+                    onUndo = ::undo,
+                    onRedo = ::redo,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                // Colour key + status, bottom-left of the workspace.
+                val key = sketch.labels.joinToString(" · ") { it.text }
+                Text(
+                    (if (key.isBlank()) "Paint big colour blocks, then name each colour" else key) +
+                        if (toast != null) "   ·   $toast" else "",
+                    fontSize = 12.sp, maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.align(Alignment.BottomStart).padding(10.dp),
+                )
+                val rawPainting = pipelineState.preview
+                val painting by produceState<Bitmap?>(rawPainting, rawPainting, sketch.focusLayerId, sketch.blur, sketch.layers, sketch.strokes) {
+                    val img = rawPainting
+                    value = if (img == null || sketch.focusLayerId == null) img else {
+                        val sk = sketch
+                        withContext(Dispatchers.Default) { DepthOfField.apply(img, sk) }
                     }
                 }
+                val defaultOffset = with(density) { IntOffset((maxWidth - aiSide - 16.dp).roundToPx().coerceAtLeast(0), 16.dp.roundToPx()) }
+                FloatingWindow(
+                    title = "AI painting",
+                    image = (painting ?: hintPreview).asImageBitmap(),
+                    offset = aiOffset ?: defaultOffset,
+                    side = aiSide,
+                    folded = aiFolded,
+                    onMove = { aiOffset = it },
+                    onResize = { aiSide = it },
+                    onFold = { aiFolded = !aiFolded },
+                    footer = when {
+                        !modelsPresentState -> "Painter models not found — Setup (⚙)"
+                        !engineReady -> activeEngine.statusMessage
+                        pipelineState.stage == GenerationStage.ERROR -> "Failed: ${pipelineState.error}"
+                        painting == null -> "Waiting for paint… (how the AI squints at it)"
+                        else -> "${pipelineState.stageLabel} · step ${pipelineState.step}/${pipelineState.totalSteps}"
+                    },
+                )
             }
 
             // ===================== DOCK =====================
             if (dockOpen) {
+                DockResizeHandle(dockWidth) { dockWidth = it }
                 StudioDock(
+                    width = dockWidth,
                     tabs = listOf(
                         Icons.Outlined.Layers to "Layers",
                         Icons.Outlined.Palette to "Colours",
@@ -421,11 +496,38 @@ fun SketchScreen(
                             importStatus = importStatus,
                             onImport = { pickLauncher.launch(null) },
                             onRetry = { loadAttempt++ },
+                            onModelsChanged = ::reloadModels,
                         )
                     }
                 }
             }
         }
+    }
+
+    if (showSave) {
+        SaveDialog(
+            initialName = projectName ?: Projects.defaultName(Projects.Kind.PAINT),
+            onSave = { name ->
+                showSave = false
+                val thumb = SketchConditioning.renderPainting(sketch, 256)
+                runCatching { Projects.savePainting(context, name, sketch, pipelineState.preview, pipelineState.preview ?: thumb) }
+                    .onSuccess { projectName = name; toast = "Saved “$name”" }
+                    .onFailure { toast = "Couldn't save: ${it.message}" }
+            },
+            onDismiss = { showSave = false },
+        )
+    }
+    if (showOpen) {
+        OpenDialog(
+            kind = Projects.Kind.PAINT,
+            onOpen = { e ->
+                showOpen = false
+                runCatching { Projects.loadPainting(e) }
+                    .onSuccess { loaded -> edit(loaded); projectName = e.name; viewScale = 1f; viewOffset = Offset.Zero; toast = "Opened “${e.name}”" }
+                    .onFailure { toast = "Couldn't open: ${it.message}" }
+            },
+            onDismiss = { showOpen = false },
+        )
     }
 }
 
@@ -572,12 +674,20 @@ private fun SetupPanel(
     importStatus: String?,
     onImport: () -> Unit,
     onRetry: () -> Unit,
+    onModelsChanged: () -> Unit,
 ) {
     val context = LocalContext.current
-    SectionTitle("Painter models")
-    Hint(if (modelsPresent) "Installed · ${engine.statusMessage}" else "Not installed. Import stable_diffusion_v1_5 and controlnet_canny from Downloads.")
-    Button(onImport, enabled = !importing) { Text(if (importing) "Importing…" else "Import models") }
+    SectionTitle("Painter")
+    Hint(if (modelsPresent) engine.statusMessage else "Painter models not found yet — see Models below.")
+    if (importing) Hint("Importing…")
     importStatus?.let { Hint(it) }
+    ModelsSetupPanel(onChanged = onModelsChanged, onImportCopy = onImport)
+    SectionTitle("Voice")
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Switch(AppSettings.listenWhileDrawing, { AppSettings.setListenWhileDrawing(context, it) })
+        Text("  Listen while I draw", fontSize = 14.sp)
+    }
+    Hint("Opens the mic when you paint a colour with no name yet; closes ~5 s after you stop if you say nothing.")
     if (modelsPresent && !engine.isReady && engine.statusMessage.startsWith("AI failed")) {
         OutlinedButton(onRetry) { Text("Retry loading") }
     }
@@ -602,10 +712,12 @@ private fun SetupPanel(
 // ============================================================ canvas
 
 /**
- * The drawing surface.
+ * The workspace: a grey pasteboard filling the main area with the square
+ * canvas ("paper") in the middle.
  *  - Pen: draws straight away (other touches are ignored — palm rejection).
  *  - One finger: draws once it moves, unless a second finger lands first.
- *  - Two / three fingers: a quick tap = undo / redo; moving = zoom and pan the view.
+ *  - Two / three fingers: a quick tap = undo / redo; moving = zoom and pan.
+ *  - Hold space (keyboard): one finger / the pen pans instead of drawing.
  *  - Move tool: one finger drags the selected layer, two fingers pinch it.
  */
 @Composable
@@ -618,6 +730,7 @@ private fun SketchCanvas(
     viewOffset: Offset,
     brushFlashAt: Long,
     onView: (Float, Offset) -> Unit,
+    onStrokeStart: () -> Unit,
     onStroke: (points: List<SketchPoint>, erase: Boolean) -> Unit,
     onTransform: (dx: Float, dy: Float, scale: Float) -> Unit,
     onUndo: () -> Unit,
@@ -628,6 +741,7 @@ private fun SketchCanvas(
     var currentErasing by remember { mutableStateOf(false) }
     val latestTool by rememberUpdatedState(tool)
     val latestOnStroke by rememberUpdatedState(onStroke)
+    val latestOnStrokeStart by rememberUpdatedState(onStrokeStart)
     val latestOnTransform by rememberUpdatedState(onTransform)
     val latestOnView by rememberUpdatedState(onView)
     val latestOnUndo by rememberUpdatedState(onUndo)
@@ -640,7 +754,6 @@ private fun SketchCanvas(
             setShadowLayer(6f, 0f, 0f, android.graphics.Color.WHITE)
         }
     }
-    // Brush-size circle for a moment after the size changes (pen slide).
     var showBrushRing by remember { mutableStateOf(false) }
     LaunchedEffect(brushFlashAt) {
         if (brushFlashAt == 0L) return@LaunchedEffect
@@ -648,135 +761,152 @@ private fun SketchCanvas(
     }
 
     Canvas(
-        modifier = modifier
-            .background(Color(SketchConditioning.PAPER))
-            .studioFrame()
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    val down = awaitFirstDown()
-                    val w = size.width.toFloat().coerceAtLeast(1f)
-                    val h = size.height.toFloat().coerceAtLeast(1f)
-                    fun norm(o: Offset): SketchPoint {
-                        val c = (o - latestOffset) / latestScale
-                        return SketchPoint((c.x / w).coerceIn(0f, 1f), (c.y / h).coerceIn(0f, 1f))
-                    }
-                    val isPen = down.type == PointerType.Stylus || down.type == PointerType.Eraser
-                    val startTime = SystemClock.uptimeMillis()
-                    down.consume()
+        modifier = modifier.pointerInput(Unit) {
+            awaitEachGesture {
+                val down = awaitFirstDown()
+                val vw = size.width.toFloat()
+                val vh = size.height.toFloat()
+                // The paper: a centred square, 92% of the shorter side, before zoom.
+                val side = minOf(vw, vh) * PAPER_FRACTION
+                val paperTL = Offset((vw - side) / 2f, (vh - side) / 2f)
+                fun norm(o: Offset): SketchPoint {
+                    val c = (o - latestOffset) / latestScale - paperTL
+                    return SketchPoint((c.x / side).coerceIn(-.2f, 1.2f), (c.y / side).coerceIn(-.2f, 1.2f))
+                }
+                val isPen = down.type == PointerType.Stylus || down.type == PointerType.Eraser
+                val startTime = SystemClock.uptimeMillis()
+                down.consume()
 
-                    // ---- Move tool ----
-                    if (latestTool == PaintTool.MOVE) {
-                        var prev = down.position
-                        var prevDist = 0f
-                        var pinching = false
-                        var maxFingers = 1
-                        var travelled = 0f
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val pressed = event.changes.filter { it.pressed }
-                            if (pressed.isEmpty()) break
-                            maxFingers = maxOf(maxFingers, pressed.size)
-                            if (pressed.size >= 2) {
-                                val d = (pressed[0].position - pressed[1].position).getDistance()
-                                if (pinching && prevDist > 1f) latestOnTransform(0f, 0f, d / prevDist)
-                                pinching = true; prevDist = d; travelled += 10f
-                            } else if (!pinching) {
-                                val p = pressed[0].position
-                                travelled += (p - prev).getDistance()
-                                latestOnTransform((p.x - prev.x) / w / latestScale, (p.y - prev.y) / h / latestScale, 1f)
-                                prev = p
-                            }
-                            event.changes.forEach { it.consume() }
-                        }
-                        return@awaitEachGesture
+                // ---- Hold space: pan ----
+                if (KeyState.spaceDown) {
+                    var prev = down.position
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val ch = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!ch.pressed) break
+                        latestOnView(latestScale, latestOffset + (ch.position - prev))
+                        prev = ch.position
+                        event.changes.forEach { it.consume() }
                     }
+                    return@awaitEachGesture
+                }
 
-                    // ---- Pen: draw immediately, ignore other touches ----
-                    val erase = latestTool == PaintTool.ERASER || down.type == PointerType.Eraser ||
-                        currentEvent.buttons.isSecondaryPressed || currentEvent.buttons.isTertiaryPressed
-                    if (down.type == PointerType.Eraser) PenInput.noteSeen("pen eraser end")
-                    val pts = mutableListOf(norm(down.position))
-                    if (isPen) {
-                        currentErasing = erase
-                        current = pts.toList()
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!change.pressed) break
-                            val p = norm(change.position)
-                            val last = pts.last()
-                            if (abs(p.x - last.x) + abs(p.y - last.y) > 0.002f / latestScale) { pts.add(p); current = pts.toList() }
-                            event.changes.forEach { it.consume() }
-                        }
-                        current = null
-                        latestOnStroke(pts.toList(), erase)
-                        return@awaitEachGesture
-                    }
-
-                    // ---- Finger: wait to see if it's a paint stroke or a multi-finger gesture ----
-                    var drawing = false
-                    var multi = false
-                    var maxFingers = 1
-                    var moved = 0f
-                    var prevCen = Offset.Zero
+                // ---- Move tool ----
+                if (latestTool == PaintTool.MOVE) {
+                    var prev = down.position
                     var prevDist = 0f
-                    val startPos = down.position
+                    var pinching = false
                     while (true) {
                         val event = awaitPointerEvent()
                         val pressed = event.changes.filter { it.pressed }
                         if (pressed.isEmpty()) break
-                        if (!drawing && pressed.size >= 2) {
-                            val cen = pressed.fold(Offset.Zero) { a, c -> a + c.position } / pressed.size.toFloat()
-                            val dist = if (pressed.size >= 2) (pressed[0].position - pressed[1].position).getDistance() else 0f
-                            if (!multi || pressed.size != maxFingers) {
-                                multi = true; prevCen = cen; prevDist = dist
-                            } else {
-                                val pan = cen - prevCen
-                                moved += pan.getDistance() + abs(dist - prevDist)
-                                if (moved > 24f) {
-                                    // zoom about the fingers' centre
-                                    val f = if (prevDist > 1f) (dist / prevDist) else 1f
-                                    val newScale = (latestScale * f).coerceIn(1f, 6f)
-                                    val realF = newScale / latestScale
-                                    val newOffset = cen - (prevCen - latestOffset) * realF
-                                    latestOnView(newScale, if (newScale <= 1.001f) Offset.Zero else newOffset)
-                                }
-                                prevCen = cen; prevDist = dist
-                            }
-                            maxFingers = maxOf(maxFingers, pressed.size)
-                            current = null
-                        } else if (!multi) {
-                            val change = pressed.firstOrNull { it.id == down.id } ?: break
-                            val p = change.position
-                            if (!drawing && hypot(p.x - startPos.x, p.y - startPos.y) > 10f) {
-                                drawing = true; currentErasing = erase
-                            }
-                            if (drawing) {
-                                val np = norm(p)
-                                val last = pts.last()
-                                if (abs(np.x - last.x) + abs(np.y - last.y) > 0.002f / latestScale) { pts.add(np); current = pts.toList() }
-                            }
+                        if (pressed.size >= 2) {
+                            val d = (pressed[0].position - pressed[1].position).getDistance()
+                            if (pinching && prevDist > 1f) latestOnTransform(0f, 0f, d / prevDist)
+                            pinching = true; prevDist = d
+                        } else if (!pinching) {
+                            val p = pressed[0].position
+                            latestOnTransform((p.x - prev.x) / side / latestScale, (p.y - prev.y) / side / latestScale, 1f)
+                            prev = p
                         }
                         event.changes.forEach { it.consume() }
                     }
-                    current = null
-                    val quick = SystemClock.uptimeMillis() - startTime < 350 && moved < 24f
-                    when {
-                        multi && quick && maxFingers == 2 -> latestOnUndo()
-                        multi && quick && maxFingers >= 3 -> latestOnRedo()
-                        multi -> Unit
-                        drawing || pts.size == 1 -> latestOnStroke(pts.toList(), erase) // a dab counts
-                    }
+                    return@awaitEachGesture
                 }
-            },
+
+                val erase = latestTool == PaintTool.ERASER || down.type == PointerType.Eraser ||
+                    currentEvent.buttons.isSecondaryPressed || currentEvent.buttons.isTertiaryPressed
+                if (down.type == PointerType.Eraser) PenInput.noteSeen("pen eraser end")
+                val pts = mutableListOf(norm(down.position))
+
+                // ---- Pen: draw immediately, ignore other touches ----
+                if (isPen) {
+                    currentErasing = erase
+                    current = pts.toList()
+                    if (!erase) latestOnStrokeStart()
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) break
+                        val p = norm(change.position)
+                        val last = pts.last()
+                        if (abs(p.x - last.x) + abs(p.y - last.y) > 0.002f / latestScale) { pts.add(p); current = pts.toList() }
+                        event.changes.forEach { it.consume() }
+                    }
+                    current = null
+                    latestOnStroke(pts.toList(), erase)
+                    return@awaitEachGesture
+                }
+
+                // ---- Finger: paint stroke, or a multi-finger gesture ----
+                var drawing = false
+                var multi = false
+                var maxFingers = 1
+                var moved = 0f
+                var prevCen = Offset.Zero
+                var prevDist = 0f
+                var prevCount = 0
+                val startPos = down.position
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val pressed = event.changes.filter { it.pressed }
+                    if (pressed.isEmpty()) break
+                    if (!drawing && pressed.size >= 2) {
+                        val cen = pressed.fold(Offset.Zero) { a, c -> a + c.position } / pressed.size.toFloat()
+                        val dist = (pressed[0].position - pressed[1].position).getDistance()
+                        if (!multi || pressed.size != prevCount) {
+                            multi = true
+                        } else {
+                            moved += (cen - prevCen).getDistance() + abs(dist - prevDist)
+                            if (moved > 24f) {
+                                val f = if (prevDist > 1f) dist / prevDist else 1f
+                                val newScale = (latestScale * f).coerceIn(0.3f, 8f)
+                                val realF = newScale / latestScale
+                                // keep the point under the fingers' centre still while zooming, and follow the pan
+                                latestOnView(newScale, cen - (prevCen - latestOffset) * realF)
+                            }
+                        }
+                        prevCen = cen; prevDist = dist; prevCount = pressed.size
+                        maxFingers = maxOf(maxFingers, pressed.size)
+                        current = null
+                    } else if (!multi) {
+                        val change = pressed.firstOrNull { it.id == down.id } ?: break
+                        val p = change.position
+                        if (!drawing && hypot(p.x - startPos.x, p.y - startPos.y) > 10f) {
+                            drawing = true; currentErasing = erase
+                            if (!erase) latestOnStrokeStart()
+                        }
+                        if (drawing) {
+                            val np = norm(p)
+                            val last = pts.last()
+                            if (abs(np.x - last.x) + abs(np.y - last.y) > 0.002f / latestScale) { pts.add(np); current = pts.toList() }
+                        }
+                    }
+                    event.changes.forEach { it.consume() }
+                }
+                current = null
+                val quick = SystemClock.uptimeMillis() - startTime < 350 && moved < 24f
+                when {
+                    multi && quick && maxFingers == 2 -> latestOnUndo()
+                    multi && quick && maxFingers >= 3 -> latestOnRedo()
+                    multi -> Unit
+                    drawing || pts.size == 1 -> latestOnStroke(pts.toList(), erase) // a dab counts
+                }
+            }
+        },
     ) {
-        val w = size.width
-        val h = size.height
-        clipRect {
-            withTransform({
-                translate(viewOffset.x, viewOffset.y)
-                scale(viewScale, viewScale, pivot = Offset.Zero)
-            }) {
+        val side = minOf(size.width, size.height) * PAPER_FRACTION
+        val tl = Offset((size.width - side) / 2f, (size.height - side) / 2f)
+        withTransform({
+            translate(viewOffset.x, viewOffset.y)
+            scale(viewScale, viewScale, pivot = Offset.Zero)
+            translate(tl.x, tl.y)
+        }) {
+            val w = side
+            val h = side
+            // paper
+            drawRect(Color(SketchConditioning.PAPER), size = androidx.compose.ui.geometry.Size(w, h))
+            clipRect(0f, 0f, w, h) {
                 fun styleFor(width: Float) = DrawStroke(width = (width * w).coerceAtLeast(1.5f), cap = StrokeCap.Round, join = StrokeJoin.Round)
                 fun pathOf(points: List<SketchPoint>): Path = Path().apply {
                     moveTo(points[0].x * w, points[0].y * h)
@@ -803,14 +933,18 @@ private fun SketchCanvas(
                     drawContext.canvas.nativeCanvas.drawText(label.text, b[0] * w, y, textPaint)
                 }
             }
+            drawRect(Color.Gray.copy(alpha = .5f), size = androidx.compose.ui.geometry.Size(w, h), style = DrawStroke(1f / viewScale))
             if (showBrushRing) {
-                val r = (brush * w * viewScale / 2f).coerceAtLeast(2f)
+                val r = (brush * w / 2f).coerceAtLeast(2f)
                 drawCircle(Color(color).copy(alpha = .35f), r, Offset(w / 2, h / 2))
-                drawCircle(Color.DarkGray, r, Offset(w / 2, h / 2), style = DrawStroke(2f))
+                drawCircle(Color.DarkGray, r, Offset(w / 2, h / 2), style = DrawStroke(2f / viewScale))
             }
         }
     }
 }
+
+/** How much of the workspace's shorter side the paper fills at 100% zoom. */
+private const val PAPER_FRACTION = 0.92f
 
 /** Paint colours. Each becomes a key once named ("blue = water"). */
 private val PALETTE: List<Int> = listOf(

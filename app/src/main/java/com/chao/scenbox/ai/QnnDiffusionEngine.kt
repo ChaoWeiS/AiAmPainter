@@ -175,9 +175,8 @@ class QnnDiffusionEngine(
                 //    graph, so its "unet" spec wins over the SD UNet's;
                 //    text encoder + VAE specs come from the SD bundle.
                 val parsed = mutableMapOf<String, Map<String, TensorSpec>>()
-                val baseDir = ModelManager.modelsDir(context)
-                val sdDir = File(baseDir, "stable_diffusion_v1_5")
-                val cnDir = File(baseDir, "controlnet_canny")
+                val sdDir = ModelManager.bundleDir(context, ModelManager.SD_ID)
+                val cnDir = ModelManager.bundleDir(context, ModelManager.CN_ID)
                 for ((subName, spec) in parseMetadataFile(File(sdDir, "metadata.json"))) {
                     parsed[subName] = spec
                 }
@@ -780,10 +779,12 @@ class QnnDiffusionEngine(
         appendLine("Native libs in ${libDir.path}:")
         appendLine(libs ?: "  (none found)")
         appendLine("ADSP_LIBRARY_PATH=${System.getenv("ADSP_LIBRARY_PATH")}")
-        val base = ModelManager.modelsDir(context)
         appendLine("Model files:")
-        base.walkTopDown().filter { it.isFile && (it.extension == "onnx" || it.extension == "bin") }
-            .forEach { appendLine("  ${it.relativeTo(base).path} (${it.length()} B)") }
+        for (base in listOf(ModelManager.bundleDir(context, ModelManager.SD_ID), ModelManager.bundleDir(context, ModelManager.CN_ID))) {
+            appendLine(" ${base.path}")
+            base.walkTopDown().filter { it.isFile && (it.extension == "onnx" || it.extension == "bin") }
+                .forEach { appendLine("  ${it.relativeTo(base).path} (${it.length()} B)") }
+        }
         appendLine("Log (QNN / ORT / FastRPC):")
         try {
             val proc = ProcessBuilder(

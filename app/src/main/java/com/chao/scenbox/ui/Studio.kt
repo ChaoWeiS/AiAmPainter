@@ -156,12 +156,13 @@ fun StudioDock(
     tabs: List<Pair<ImageVector, String>>,
     selected: Int,
     onSelect: (Int) -> Unit,
+    width: androidx.compose.ui.unit.Dp = 280.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(280.dp)
+            .width(width)
             .background(MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
         Row(Modifier.fillMaxWidth().padding(4.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {

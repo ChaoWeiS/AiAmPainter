@@ -22,6 +22,15 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Image as ImageIcon
+import androidx.compose.material.icons.outlined.Save
+import androidx.compose.ui.unit.IntOffset
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import com.chao.scenbox.ai.StubDiffusionEngine
+import com.chao.scenbox.project.Projects
+import android.os.SystemClock
 import androidx.compose.material.icons.outlined.Casino
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
@@ -56,6 +65,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -134,7 +144,8 @@ fun LayoutScreen(
 
     // --- Live preview (SDXS) ---------------------------------------------
     var sdxsPresent by remember { mutableStateOf(ModelManager.sdxsPresent(context)) }
-    LaunchedEffect(sdxsPresent) { if (sdxsPresent && !sdxs.isReady) sdxs.load() }
+    var sdxsReload by remember { mutableStateOf(0) }
+    LaunchedEffect(sdxsPresent, sdxsReload) { if (sdxsPresent && !sdxs.isReady) sdxs.load() }
     var liveImage by remember { mutableStateOf<Bitmap?>(null) }
     var liveError by remember { mutableStateOf<String?>(null) }
     val currentLayout by rememberUpdatedState(layout)
@@ -225,27 +236,44 @@ fun LayoutScreen(
     DisposableEffect(voice) { onDispose { voice.stop() } }
     var listening by remember { mutableStateOf(false) }
     var voiceStatus by remember { mutableStateOf<String?>(null) }
-    fun startListening() {
+    // "Listen while I draw": adding a shape opens the mic for its name; it
+    // closes ~5 s after you last touched the scene if nothing was said.
+    var autoListening by remember { mutableStateOf(false) }
+    var lastTouchAt by remember { mutableLongStateOf(0L) }
+    var heardAny by remember { mutableStateOf(false) }
+    fun startListening(auto: Boolean = false) {
         val id = selectedId ?: run { voiceStatus = "Select a shape first, then name it."; return }
-        listening = true
+        listening = true; autoListening = auto; heardAny = false
         voiceStatus = "Listening…"
         voice.listen(
-            onPartial = { voiceStatus = "“$it”" },
+            onPartial = { heardAny = true; voiceStatus = "“$it”" },
             onResult = { text ->
-                listening = false
+                listening = false; autoListening = false
                 voiceStatus = null
                 edit { it.update(id) { o -> o.copy(label = text.trim()) } }
             },
-            onError = { msg -> listening = false; voiceStatus = msg },
+            onError = { msg ->
+                listening = false
+                if (autoListening && SystemClock.uptimeMillis() - lastTouchAt < AUTO_LISTEN_GRACE_MS) startListening(auto = true)
+                else { val wasAuto = autoListening; autoListening = false; voiceStatus = if (wasAuto) null else msg }
+            },
         )
     }
+    LaunchedEffect(listening, autoListening) {
+        while (listening && autoListening) {
+            delay(400)
+            if (!heardAny && SystemClock.uptimeMillis() - lastTouchAt > AUTO_LISTEN_GRACE_MS) {
+                voice.stop(); listening = false; autoListening = false; voiceStatus = null
+            }
+        }
+    }
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startListening() else voiceStatus = "Microphone permission denied — type the name instead."
+        if (granted) startListening(auto = false) else voiceStatus = "Microphone permission denied — type the name instead."
     }
     fun onMic() {
         if (listening) { voice.stop(); listening = false; return }
         val ok = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (ok) startListening() else micPermission.launch(Manifest.permission.RECORD_AUDIO)
+        if (ok) startListening(auto = false) else micPermission.launch(Manifest.permission.RECORD_AUDIO)
     }
     LaunchedEffect(Unit) {
         PenInput.gestures.collect { g ->
@@ -264,7 +292,37 @@ fun LayoutScreen(
     val sel = layout.byId(selectedId)
     var dockOpen by remember { mutableStateOf(true) }
     var dockTab by remember { mutableStateOf(0) }
-    fun addShape(s: Shape) { val (l, id) = layout.add(s); layout = l; version++; selectedId = id; dockOpen = true; dockTab = 0 }
+    var dockWidth by remember { mutableStateOf(300.dp) }
+    var aiOffset by remember { mutableStateOf<IntOffset?>(null) }
+    var aiSide by remember { mutableStateOf(400.dp) }
+    var aiFolded by remember { mutableStateOf(false) }
+    var projectName by remember { mutableStateOf<String?>(null) }
+    var showSave by remember { mutableStateOf(false) }
+    var showOpen by remember { mutableStateOf(false) }
+    var toast by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(toast) { if (toast != null) { delay(2500); toast = null } }
+    fun reloadModels() {
+        ModelManager.scan(context, force = true)
+        sdxs.release()
+        sdxsPresent = ModelManager.sdxsPresent(context)
+        sdxsReload++
+        runCatching { activeEngine.release() }
+        modelsPresentState = ModelManager.allPresent(context)
+        activeEngine = if (modelsPresentState) QnnDiffusionEngine(context.applicationContext) else StubDiffusionEngine()
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        if ((!sdxsPresent || !modelsPresentState) && ModelManager.hasAllFilesAccess()) {
+            ModelManager.scan(context, force = true)
+            if (ModelManager.sdxsPresent(context) != sdxsPresent || ModelManager.allPresent(context) != modelsPresentState) reloadModels()
+        }
+    }
+    fun addShape(s: Shape) {
+        val (l, id) = layout.add(s); layout = l; version++; selectedId = id; dockOpen = true; dockTab = 0
+        lastTouchAt = SystemClock.uptimeMillis()
+        if (AppSettings.listenWhileDrawing && !listening &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) startListening(auto = true)
+    }
 
     Column(Modifier.fillMaxSize()) {
         // ===================== TOP BAR =====================
@@ -283,6 +341,16 @@ fun LayoutScreen(
                 }
             },
             end = {
+                ToolIcon(Icons.Outlined.Save, "Save", { showSave = true })
+                ToolIcon(Icons.Outlined.FolderOpen, "Open", { showOpen = true })
+                ToolIcon(ImageIcon, "Export the AI picture to the gallery", {
+                    val img = pipelineState.preview?.takeIf { fullVersion == version } ?: liveImage
+                    toast = when {
+                        img == null -> "Nothing painted yet"
+                        Projects.exportToGallery(context, projectName ?: Projects.defaultName(Projects.Kind.LAYOUT), img) -> "Saved to Pictures/AiAmPainter"
+                        else -> "Couldn't save the picture"
+                    }
+                })
                 ToolIcon(Icons.Outlined.Layers, if (dockOpen) "Hide panels" else "Show panels", { dockOpen = !dockOpen }, selected = dockOpen)
                 help()
             },
@@ -313,18 +381,21 @@ fun LayoutScreen(
             }
 
             // ===================== MAIN: 3D view + AI =====================
-            BoxWithConstraints(Modifier.weight(1f).fillMaxSize().padding(10.dp)) {
-                val side = minOf((maxWidth - 10.dp) / 2, maxHeight - 40.dp)
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            BoxWithConstraints(Modifier.weight(1f).fillMaxSize().background(WorkspaceColor)) {
+                val side = minOf(maxWidth, maxHeight) - 24.dp
+                val density = androidx.compose.ui.platform.LocalDensity.current
+                Box(Modifier.fillMaxSize()) {
                 val layoutNow by rememberUpdatedState(layout)
                 Box(
                     modifier = Modifier
+                        .align(Alignment.Center)
                         .size(side)
                         .studioFrame()
                         .background(Color(0xFFF4F1EA))
                         .pointerInput(Unit) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
+                        lastTouchAt = SystemClock.uptimeMillis()
                                 val viewSize = size.width.toFloat()
                                 val l0 = layoutNow
                                 val proj0 = LayoutRenderer.Projector(l0.camera, viewSize)
@@ -400,6 +471,7 @@ fun LayoutScreen(
                                     ev.changes.forEach { it.consume() }
                                 }
                                 if (!moved && hit == null) selectedId = null
+                        lastTouchAt = SystemClock.uptimeMillis()
                             }
                         },
                 ) {
@@ -438,35 +510,41 @@ fun LayoutScreen(
                     )
                 }
 
-                    Column {
-                        val showFull = fullFresh && fullVersion == version && pipelineState.preview != null &&
-                            pipelineState.stage != GenerationStage.ERROR && pipelineState.stage != GenerationStage.STOPPED
-                        val shown: Bitmap = when {
-                            showAiView -> controlPreview
-                            showFull -> pipelineState.preview!!
-                            liveImage != null -> liveImage!!
-                            else -> controlPreview
-                        }
-                        Image(shown.asImageBitmap(), "AI picture", Modifier.size(side).studioFrame())
-                        Text(
-                            when {
-                                showAiView -> "What the AI sees (hard = crisp lines, soft = blurred)"
-                                showFull -> "Full painting · step ${pipelineState.step}/${pipelineState.totalSteps}"
-                                liveImage != null -> "Live · ${sdxs.lastFrameMs} ms/frame" +
-                                    if (sdxs.lastFrameMs > 0) " (~${1000 / sdxs.lastFrameMs} fps)" else ""
-                                !sdxsPresent -> "Live preview not installed — Setup panel"
-                                else -> sdxs.statusMessage
-                            },
-                            fontSize = 12.sp, maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.width(side).padding(top = 4.dp),
-                        )
+                    val showFull = fullFresh && fullVersion == version && pipelineState.preview != null &&
+                        pipelineState.stage != GenerationStage.ERROR && pipelineState.stage != GenerationStage.STOPPED
+                    val shown: Bitmap = when {
+                        showAiView -> controlPreview
+                        showFull -> pipelineState.preview!!
+                        liveImage != null -> liveImage!!
+                        else -> controlPreview
                     }
+                    val defaultOffset = with(density) { IntOffset((maxWidth - aiSide - 16.dp).roundToPx().coerceAtLeast(0), 16.dp.roundToPx()) }
+                    FloatingWindow(
+                        title = if (showAiView) "What the AI sees" else "AI picture",
+                        image = shown.asImageBitmap(),
+                        offset = aiOffset ?: defaultOffset,
+                        side = aiSide,
+                        folded = aiFolded,
+                        onMove = { aiOffset = it },
+                        onResize = { aiSide = it },
+                        onFold = { aiFolded = !aiFolded },
+                        footer = when {
+                            showAiView -> "hard = crisp lines, soft = blurred"
+                            showFull -> "Full painting · step ${pipelineState.step}/${pipelineState.totalSteps}"
+                            liveImage != null -> "Live · ${sdxs.lastFrameMs} ms/frame" +
+                                if (sdxs.lastFrameMs > 0) " (~${1000 / sdxs.lastFrameMs} fps)" else ""
+                            !sdxsPresent -> "Live preview not found — Setup (⚙)"
+                            else -> sdxs.statusMessage
+                        } + (toast?.let { "  ·  $it" } ?: ""),
+                    )
                 }
             }
 
             // ===================== DOCK =====================
             if (dockOpen) {
+                DockResizeHandle(dockWidth) { dockWidth = it }
                 StudioDock(
+                    width = dockWidth,
                     tabs = listOf(
                         BoxIcon to "Shape",
                         Icons.Outlined.AutoAwesome to "AI",
@@ -539,14 +617,45 @@ fun LayoutScreen(
                                     else -> "Ready"
                                 },
                             )
-                            Button({ pickLauncher.launch(null) }, enabled = !importing) { Text(if (importing) "Importing…" else "Import models") }
-                            Hint("Pick the sdxs_512 folder (live preview), or the painter bundles.")
                             importStatus?.let { Hint(it) }
+                            ModelsSetupPanel(onChanged = ::reloadModels, onImportCopy = { pickLauncher.launch(null) })
+                            SectionTitle("Voice")
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Switch(AppSettings.listenWhileDrawing, { AppSettings.setListenWhileDrawing(context, it) })
+                                Text("  Listen while I draw", fontSize = 13.sp)
+                            }
+                            Hint("Adding a shape opens the mic for its name; it closes ~5 s later if you say nothing.")
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showSave) {
+        SaveDialog(
+            initialName = projectName ?: Projects.defaultName(Projects.Kind.LAYOUT),
+            onSave = { name ->
+                showSave = false
+                val ai = pipelineState.preview?.takeIf { fullVersion == version } ?: liveImage
+                runCatching { Projects.saveLayout(context, name, layout, ai, ai ?: controlPreview) }
+                    .onSuccess { projectName = name; toast = "Saved “$name”" }
+                    .onFailure { toast = "Couldn't save: ${it.message}" }
+            },
+            onDismiss = { showSave = false },
+        )
+    }
+    if (showOpen) {
+        OpenDialog(
+            kind = Projects.Kind.LAYOUT,
+            onOpen = { e ->
+                showOpen = false
+                runCatching { Projects.loadLayout(e) }
+                    .onSuccess { l -> layout = l; version++; selectedId = null; projectName = e.name; toast = "Opened “${e.name}”" }
+                    .onFailure { toast = "Couldn't open: ${it.message}" }
+            },
+            onDismiss = { showOpen = false },
+        )
     }
 }
 

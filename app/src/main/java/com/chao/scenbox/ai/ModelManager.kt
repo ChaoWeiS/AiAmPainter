@@ -1,6 +1,8 @@
 package com.chao.scenbox.ai
 
 import android.content.Context
+import android.os.Build
+import android.os.Environment
 import java.io.File
 
 /**
@@ -65,13 +67,105 @@ object ModelManager {
         "controlnet_canny" to listOf("controlnet", "unet"),
     )
 
+    /** The app's own copy of imported models (the old Import button). */
     fun modelsDir(context: Context): File =
         File(context.getExternalFilesDir(null), "models")
 
+    const val SD_ID = "stable_diffusion_v1_5"
+    const val CN_ID = "controlnet_canny"
     /** The one-step live-preview models (training/sdxs_export.py), see SdxsEngine. */
     const val SDXS_ID = "sdxs_512"
 
-    fun sdxsDir(context: Context): File = File(modelsDir(context), SDXS_ID)
+    // ---------------------------------------------------------------- finder
+    // (2026-12-11) Models are read where they are — Downloads, Documents or
+    // the shared /sdcard/AiAmPainter/models folder — once "All files access"
+    // is allowed, so the 2+ GB bundles aren't copied into the app. Several
+    // bundles of one kind (e.g. a celestial-trained painter) can sit side by
+    // side; Setup picks which one is used.
+
+    data class FoundBundle(val kind: String, val dir: File, val complete: Boolean, val missing: List<String>)
+
+    fun hasAllFilesAccess(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
+
+    /** Drop your models here (any sub-folder); also where projects are saved. */
+    fun sharedRoot(): File = File(Environment.getExternalStorageDirectory(), "AiAmPainter")
+    fun userModelsDir(): File = File(sharedRoot(), "models")
+
+    @Volatile private var cache: List<FoundBundle>? = null
+
+    fun scan(context: Context, force: Boolean = false): List<FoundBundle> {
+        cache?.let { if (!force) return it }
+        val roots = mutableListOf(modelsDir(context))
+        if (hasAllFilesAccess()) {
+            runCatching { userModelsDir().mkdirs() }
+            val ext = Environment.getExternalStorageDirectory()
+            roots += listOf(userModelsDir(), File(ext, Environment.DIRECTORY_DOWNLOADS), File(ext, Environment.DIRECTORY_DOCUMENTS))
+        }
+        val found = LinkedHashMap<String, FoundBundle>()
+        fun visit(dir: File, depth: Int) {
+            if (!dir.isDirectory || dir.name.startsWith(".")) return
+            val kind = kindOf(dir)
+            if (kind != null) {
+                val missing = missingIn(kind, dir)
+                found.putIfAbsent(dir.canonicalPath, FoundBundle(kind, dir, missing.isEmpty(), missing))
+                return
+            }
+            if (depth <= 0) return
+            dir.listFiles()?.filter { it.isDirectory }?.forEach { visit(it, depth - 1) }
+        }
+        for (r in roots) visit(r, 3)
+        return found.values.toList().also { cache = it }
+    }
+
+    /** What kind of bundle a folder is: by its name, else by what's inside. */
+    private fun kindOf(dir: File): String? {
+        val n = dir.name.lowercase()
+        val kids = dir.list()?.toSet() ?: return null
+        return when {
+            n.startsWith(SDXS_ID) || ("painter" in kids && "text_encoder" in kids) -> SDXS_ID
+            n.startsWith(CN_ID) || "controlnet_onnx" in kids -> CN_ID
+            n.startsWith(SD_ID) || ("unet_onnx" in kids && "text_encoder_onnx" in kids) -> SD_ID
+            else -> null
+        }
+    }
+
+    private fun missingIn(kind: String, dir: File): List<String> {
+        if (kind == SDXS_ID) {
+            return listOf("text_encoder", "painter").filterNot { part ->
+                val d = File(dir, part)
+                d.walkTopDown().any { it.isFile && it.extension == "onnx" } && d.walkTopDown().any { it.isFile && it.extension == "bin" }
+            }
+        }
+        val missing = mutableListOf<String>()
+        for (sub in REQUIRED[kind].orEmpty()) {
+            val file = resolveFile(dir, CANDIDATES[sub] ?: listOf("$sub.onnx"))
+            when {
+                file == null -> missing += CANDIDATES[sub]?.first() ?: "$sub.onnx"
+                !binSibling(file).exists() -> missing += binSibling(file).name
+            }
+        }
+        if (!File(dir, "metadata.json").exists()) missing += "metadata.json"
+        return missing
+    }
+
+    private fun prefs(context: Context) = context.getSharedPreferences("models", Context.MODE_PRIVATE)
+
+    /** Use this folder for [kind] from now on (Setup's picker). */
+    fun select(context: Context, kind: String, dir: File) {
+        prefs(context).edit().putString("sel_$kind", dir.canonicalPath).apply()
+    }
+
+    /** The folder used for [kind]: the chosen one, else the first complete one found, else the app's own copy. */
+    fun bundleDir(context: Context, kind: String): File {
+        val all = scan(context).filter { it.kind == kind }
+        val chosen = prefs(context).getString("sel_$kind", null)
+        return all.firstOrNull { it.complete && it.dir.canonicalPath == chosen }?.dir
+            ?: all.firstOrNull { it.complete }?.dir
+            ?: File(modelsDir(context), kind)
+    }
+
+    fun sdxsDir(context: Context): File = bundleDir(context, SDXS_ID)
 
     /** Both compiled parts present, each .onnx with a .bin somewhere next to it. */
     fun sdxsPresent(context: Context): Boolean {
@@ -101,7 +195,7 @@ object ModelManager {
         val base = modelsDir(context)
         val result = mutableMapOf<String, MutableMap<String, File>>()
         for ((modelId, submodels) in REQUIRED) {
-            val dir = File(base, modelId)
+            val dir = bundleDir(context, modelId)
             val roleFiles = mutableMapOf<String, File>()
             for (sub in submodels) {
                 val file = resolveFile(dir, CANDIDATES[sub] ?: listOf("$sub.onnx"))
@@ -115,7 +209,7 @@ object ModelManager {
             result[modelId] = roleFiles
         }
         // Tokenizer files: SD bundle dir first, then loose in models/.
-        val sdDir = File(base, "stable_diffusion_v1_5")
+        val sdDir = bundleDir(context, SD_ID)
         for (name in listOf("vocab.json", "merges.txt")) {
             val found = listOf(File(sdDir, name), File(base, name)).firstOrNull { it.exists() }
             if (found != null) {
@@ -129,9 +223,8 @@ object ModelManager {
 
     /** True only if every required file for every model exists. */
     fun checkModels(context: Context): List<ModelCheck> {
-        val base = modelsDir(context)
         return REQUIRED.map { (id, submodels) ->
-            val dir = File(base, id)
+            val dir = bundleDir(context, id)
             val missing = mutableListOf<String>()
             for (sub in submodels) {
                 val file = resolveFile(dir, CANDIDATES[sub] ?: listOf("$sub.onnx"))

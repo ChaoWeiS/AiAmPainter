@@ -167,7 +167,10 @@ object SketchConditioning {
             for (i in 0 until n) if ((ep[i] and 0xFF) > 127) edges[i] = true
         }
         val out = IntArray(n) { if (edges[it]) Color.WHITE else Color.BLACK }
-        val bitmap = Bitmap.createBitmap(out, SIZE, SIZE, Bitmap.Config.ARGB_8888)
+        // Mutable: pen lines are drawn on it below (a bitmap made from an
+        // IntArray is immutable — "Immutable bitmap passed to Canvas", Pad 2026-12-11).
+        val bitmap = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+        bitmap.setPixels(out, 0, SIZE, 0, 0, SIZE, SIZE)
         // Pen-thin strokes are intentional detail: keep them crisp.
         val canvas = Canvas(bitmap)
         val paint = Paint().apply {

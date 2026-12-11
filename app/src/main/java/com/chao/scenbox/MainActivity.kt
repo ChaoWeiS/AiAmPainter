@@ -55,6 +55,7 @@ import com.chao.scenbox.ui.SketchScreen
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.chao.scenbox.ui.AppSettings.load(this)
         val modelsOk = ModelManager.allPresent(this)
         // Real QNN engine when the model bundles are sideloaded,
         // honest stub otherwise. The engine does no heavy work in its
@@ -101,6 +102,11 @@ class MainActivity : ComponentActivity() {
      *  Only pen gesture codes are consumed; everything else (typing in
      *  the label box, back) passes through untouched. */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Hold space (keyboard) to pan the workspace, like Affinity / Photoshop.
+        // Not consumed, so typing a space in a name field still works.
+        if (event.keyCode == KeyEvent.KEYCODE_SPACE) {
+            com.chao.scenbox.ui.KeyState.spaceDown = event.action != KeyEvent.ACTION_UP
+        }
         if (PenInput.handleKey(event)) return true
         return super.dispatchKeyEvent(event)
     }
