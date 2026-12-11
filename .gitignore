@@ -19,3 +19,7 @@ models/
 *.apk
 *.aab
 __pycache__/
+*.zip
+replicate/
+looktest/
+sdxs_512/
