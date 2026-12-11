@@ -29,7 +29,37 @@ data class Stroke(
     val points: List<SketchPoint>,
     val width: Float = DEFAULT_BRUSH,
     val color: Int = INK,
+    /** The layer it was painted on; points are in that layer's own coordinates. */
+    val layerId: Long = 1L,
 )
+
+/**
+ * A layer, like in Photoshop / Procreate (2026-12-11). The list order is
+ * the depth order: first = furthest back, last = nearest. Nearer layers
+ * cover the ones behind (so the AI's outlines show the overlaps), carry
+ * "in the foreground / background" into the prompt, and drive the depth
+ * of field: layers far from the focus layer are blurred, near ones more
+ * (like a real lens) — "peek through a cave with out-of-focus flowers".
+ *
+ * [dx], [dy] move the whole layer (canvas fractions), [scale] grows it
+ * about the canvas centre; strokes keep their own coordinates, so the
+ * Move tool never rewrites them.
+ */
+data class SketchLayer(
+    val id: Long,
+    val name: String,
+    val visible: Boolean = true,
+    val opacity: Float = 1f,
+    val dx: Float = 0f,
+    val dy: Float = 0f,
+    val scale: Float = 1f,
+) {
+    fun toWorld(p: SketchPoint) = SketchPoint((p.x - .5f) * scale + .5f + dx, (p.y - .5f) * scale + .5f + dy)
+    fun toLocal(p: SketchPoint) = SketchPoint((p.x - .5f - dx) / scale + .5f, (p.y - .5f - dy) / scale + .5f)
+
+    /** Default names ("Layer 3") don't go into the prompt. */
+    val hasRealName: Boolean get() = !name.matches(Regex("Layer \\d+"))
+}
 
 /** Brush widths, as a fraction of the canvas side: pen line .. big block brush. */
 const val DEFAULT_BRUSH = 0.04f
@@ -72,31 +102,79 @@ enum class FollowLines(val title: String, val strength: Float, val end: Float) {
 }
 
 data class Sketch(
+    /** Every stroke, in its layer's own coordinates; see [visibleStrokes] for drawing. */
     val strokes: List<Stroke> = emptyList(),
     /** Colour key: ARGB colour -> what it means ("water", "white pillars"). */
     val colorNames: Map<Int, String> = emptyMap(),
     val style: SketchStyle = SketchStyle.CELESTIAL,
     val follow: FollowLines = FollowLines.LOOSE,
+    /** Back to front: first = background, last = foreground. */
+    val layers: List<SketchLayer> = listOf(SketchLayer(1L, "Layer 1")),
+    val activeLayerId: Long = 1L,
+    /** Depth of field: the layer in focus (null = everything sharp) and how strong the blur is (0..1). */
+    val focusLayerId: Long? = null,
+    val blur: Float = 0.5f,
     private val nextId: Long = 1L,
+    private val nextLayerId: Long = 2L,
 ) {
     val isEmpty: Boolean get() = strokes.isEmpty()
 
-    /** Named colours that are actually used on the canvas. */
-    val labels: List<SketchLabel>
-        get() = colorNames.mapNotNull { (color, text) ->
-            val ids = strokes.filter { it.color == color }.mapTo(HashSet()) { it.id }
-            if (ids.isEmpty()) null else SketchLabel(color.toLong(), text, ids, color)
+    val activeLayer: SketchLayer get() = layers.firstOrNull { it.id == activeLayerId } ?: layers.last()
+
+    /** 0 = furthest back. */
+    fun depthRank(layerId: Long): Int = layers.indexOfFirst { it.id == layerId }
+
+    /**
+     * What's actually on the canvas: visible layers back to front, each
+     * stroke moved/scaled by its layer and faded by its opacity. Drawing,
+     * the AI hint and the prompt all use this.
+     */
+    fun visibleStrokes(): List<Stroke> {
+        val byLayer = strokes.groupBy { it.layerId }
+        val out = ArrayList<Stroke>(strokes.size)
+        for (layer in layers) {
+            if (!layer.visible) continue
+            for (s in byLayer[layer.id].orEmpty()) {
+                val alpha = (((s.color ushr 24) and 0xFF) * layer.opacity.coerceIn(0f, 1f)).toInt()
+                out += s.copy(
+                    points = s.points.map(layer::toWorld),
+                    width = s.width * layer.scale,
+                    color = (alpha shl 24) or (s.color and 0xFFFFFF),
+                )
+            }
         }
+        return out
+    }
+
+    /** Named colours that are actually on the canvas (in visible layers). */
+    val labels: List<SketchLabel>
+        get() {
+            val visible = visibleStrokes()
+            return colorNames.mapNotNull { (color, text) ->
+                val ids = visible.filter { (it.color or 0xFF000000.toInt()) == color }.mapTo(HashSet()) { it.id }
+                if (ids.isEmpty()) null else SketchLabel(color.toLong(), text, ids, color)
+            }
+        }
+
+    /** The layer most of a colour's strokes are on (for "in the foreground"). */
+    fun dominantLayer(strokeIds: Set<Long>): SketchLayer? =
+        strokes.filter { it.id in strokeIds }.groupingBy { it.layerId }.eachCount()
+            .maxByOrNull { it.value }?.key?.let { id -> layers.firstOrNull { it.id == id } }
 
     fun nameOf(color: Int): String? = colorNames[color]
 
     /** Strokes whose colour has no name yet. */
     fun unlabelledStrokes(): List<Stroke> = strokes.filter { it.color !in colorNames }
 
+    /** Paint on the active layer; [points] are canvas (screen) coordinates. */
     fun addStroke(points: List<SketchPoint>, width: Float = DEFAULT_BRUSH, color: Int = INK): Sketch {
         if (points.isEmpty()) return this
+        val layer = activeLayer
         return copy(
-            strokes = strokes + Stroke(nextId, points, width.coerceIn(MIN_BRUSH, MAX_BRUSH), color),
+            strokes = strokes + Stroke(
+                nextId, points.map(layer::toLocal),
+                width.coerceIn(MIN_BRUSH, MAX_BRUSH) / layer.scale, color, layer.id,
+            ),
             nextId = nextId + 1,
         )
     }
@@ -120,7 +198,98 @@ data class Sketch(
     /** Undo the last stroke (colour names are kept). */
     fun undo(): Sketch = if (strokes.isEmpty()) this else copy(strokes = strokes.dropLast(1))
 
-    fun clear(): Sketch = copy(strokes = emptyList(), colorNames = emptyMap())
+    /** Clear everything: strokes, colour names and layers (back to one layer). */
+    fun clear(): Sketch = copy(
+        strokes = emptyList(), colorNames = emptyMap(),
+        layers = listOf(SketchLayer(nextLayerId, "Layer 1")), activeLayerId = nextLayerId,
+        focusLayerId = null, nextLayerId = nextLayerId + 1,
+    )
+
+    // ---------------- layers ----------------
+
+    fun selectLayer(id: Long): Sketch = if (layers.any { it.id == id }) copy(activeLayerId = id) else this
+
+    /** New empty layer just in front of the active one, and select it. */
+    fun addLayer(): Sketch {
+        val at = depthRank(activeLayerId).coerceAtLeast(0) + 1
+        val l = SketchLayer(nextLayerId, "Layer ${layers.size + 1}")
+        return copy(
+            layers = layers.toMutableList().apply { add(at.coerceAtMost(size), l) },
+            activeLayerId = l.id, nextLayerId = nextLayerId + 1,
+        )
+    }
+
+    fun updateLayer(id: Long, f: (SketchLayer) -> SketchLayer): Sketch =
+        copy(layers = layers.map { if (it.id == id) f(it) else it })
+
+    fun renameLayer(id: Long, name: String): Sketch =
+        updateLayer(id) { it.copy(name = name.trim().ifEmpty { it.name }) }
+
+    /** Move a layer towards the front (+1) or the back (-1). */
+    fun moveLayer(id: Long, delta: Int): Sketch {
+        val i = depthRank(id)
+        val j = i + delta
+        if (i < 0 || j !in layers.indices) return this
+        return copy(layers = layers.toMutableList().apply { add(j, removeAt(i)) })
+    }
+
+    fun deleteLayer(id: Long): Sketch {
+        if (layers.size <= 1) return copy(strokes = strokes.filter { it.layerId != id })
+        val i = depthRank(id)
+        val rest = layers.filter { it.id != id }
+        return copy(
+            layers = rest,
+            strokes = strokes.filter { it.layerId != id },
+            activeLayerId = if (activeLayerId == id) rest[(i - 1).coerceAtLeast(0)].id else activeLayerId,
+            focusLayerId = focusLayerId.takeIf { it != id },
+        )
+    }
+
+    fun duplicateLayer(id: Long): Sketch {
+        val src = layers.firstOrNull { it.id == id } ?: return this
+        val l = src.copy(id = nextLayerId, name = "${src.name} copy")
+        var nid = nextId
+        val copies = strokes.filter { it.layerId == id }.map { it.copy(id = nid++, layerId = l.id) }
+        return copy(
+            layers = layers.toMutableList().apply { add(depthRank(id) + 1, l) },
+            strokes = strokes + copies, activeLayerId = l.id,
+            nextId = nid, nextLayerId = nextLayerId + 1,
+        )
+    }
+
+    /** Fold a layer into the one behind it, keeping where everything appears. */
+    fun mergeDown(id: Long): Sketch {
+        val i = depthRank(id)
+        if (i <= 0) return this
+        val top = layers[i]
+        val below = layers[i - 1]
+        val moved = strokes.map { s ->
+            if (s.layerId != id) return@map s
+            val a = (((s.color ushr 24) and 0xFF) * (top.opacity / below.opacity.coerceAtLeast(.01f)))
+                .toInt().coerceIn(0, 255)
+            s.copy(
+                points = s.points.map { below.toLocal(top.toWorld(it)) },
+                width = s.width * top.scale / below.scale,
+                color = (a shl 24) or (s.color and 0xFFFFFF),
+                layerId = below.id,
+            )
+        }
+        return copy(
+            strokes = moved, layers = layers.filter { it.id != id },
+            activeLayerId = below.id, focusLayerId = if (focusLayerId == id) below.id else focusLayerId,
+        )
+    }
+
+    /** Move tool: shift the active layer by (dx, dy) canvas fractions and scale it by [factor]. */
+    fun transformActive(dx: Float, dy: Float, factor: Float = 1f): Sketch =
+        updateLayer(activeLayerId) {
+            it.copy(dx = it.dx + dx, dy = it.dy + dy, scale = (it.scale * factor).coerceIn(.1f, 10f))
+        }
+
+    /** Tap the focus target again to clear it (everything sharp). */
+    fun toggleFocus(id: Long): Sketch = copy(focusLayerId = if (focusLayerId == id) null else id)
+
+    fun withBlur(b: Float): Sketch = copy(blur = b.coerceIn(0f, 1f))
 
     fun withStyle(newStyle: SketchStyle): Sketch = copy(style = newStyle)
 
@@ -133,12 +302,16 @@ data class Sketch(
      */
     fun eraseAlong(path: List<SketchPoint>, radius: Float): Sketch {
         if (path.isEmpty()) return this
+        val layer = activeLayer
+        val localPath = path.map(layer::toLocal)
+        val localRadius = radius / layer.scale
         val hit = HashSet<Long>()
         for (stroke in strokes) {
-            val r = radius + stroke.width / 2f
+            if (stroke.layerId != layer.id) continue
+            val r = localRadius + stroke.width / 2f
             val r2 = r * r
             outer@ for (p in stroke.points) {
-                for (e in path) {
+                for (e in localPath) {
                     val dx = p.x - e.x
                     val dy = p.y - e.y
                     if (dx * dx + dy * dy <= r2) {
@@ -152,12 +325,12 @@ data class Sketch(
         return copy(strokes = strokes.filter { it.id !in hit })
     }
 
-    /** Bounding box (minX, minY, maxX, maxY) of a set of strokes, or null. */
+    /** Bounding box (minX, minY, maxX, maxY) of a set of strokes as they appear on the canvas, or null. */
     fun bounds(strokeIds: Set<Long>): FloatArray? {
         var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
         var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
         var any = false
-        for (s in strokes) {
+        for (s in visibleStrokes()) {
             if (s.id !in strokeIds) continue
             val r = s.width / 2f
             for (p in s.points) {

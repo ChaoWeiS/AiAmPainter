@@ -41,6 +41,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -70,6 +71,7 @@ import com.chao.scenbox.ai.ModelImporter
 import com.chao.scenbox.ai.ModelManager
 import com.chao.scenbox.ai.QnnDiffusionEngine
 import com.chao.scenbox.sketch.DEFAULT_BRUSH
+import com.chao.scenbox.sketch.DepthOfField
 import com.chao.scenbox.sketch.FollowLines
 import com.chao.scenbox.sketch.MAX_BRUSH
 import com.chao.scenbox.sketch.MIN_BRUSH
@@ -123,7 +125,10 @@ fun SketchScreen(
     // Auto-repaint: after any edit, wait for a short pause (so a burst of
     // strokes doesn't restart the NPU on every one), then start a rough.
     val engineReady = activeEngine.isReady
-    LaunchedEffect(sketch, engineReady) {
+    // Focus, blur and which layer is selected don't change the picture the AI
+    // paints (depth of field is applied afterwards), so they don't restart it.
+    val paintKey = sketch.copy(focusLayerId = null, blur = 0f, activeLayerId = 0L)
+    LaunchedEffect(paintKey, engineReady) {
         if (!engineReady || sketch.isEmpty) return@LaunchedEffect
         delay(AUTO_REPAINT_DELAY_MS)
         val snapshot = sketch
@@ -229,6 +234,7 @@ fun SketchScreen(
 
     // --- Pen tools: pen / eraser, brush size, Xiaomi pen gestures --------
     var erasing by remember { mutableStateOf(false) }
+    var moving by remember { mutableStateOf(false) }
     var brush by remember { mutableStateOf(DEFAULT_BRUSH) }
     fun changeBrush(factor: Float) {
         brush = (brush * factor).coerceIn(MIN_BRUSH, MAX_BRUSH)
@@ -237,7 +243,7 @@ fun SketchScreen(
     LaunchedEffect(Unit) {
         PenInput.gestures.collect { gesture ->
             when (gesture) {
-                PenGesture.DOUBLE_TAP, PenGesture.TOGGLE_ERASER -> erasing = !erasing
+                PenGesture.DOUBLE_TAP, PenGesture.TOGGLE_ERASER -> { erasing = !erasing; moving = false }
                 PenGesture.SQUEEZE -> onMicTapped()
                 PenGesture.SLIDE_UP -> changeBrush(BRUSH_STEP)
                 PenGesture.SLIDE_DOWN -> changeBrush(1f / BRUSH_STEP)
@@ -272,7 +278,16 @@ fun SketchScreen(
                     .verticalScroll(rememberScrollState())
                     .padding(8.dp),
             ) {
-                val painting = pipelineState.preview
+                val rawPainting = pipelineState.preview
+                // Depth of field from the layers, applied off the main thread.
+                val dofKey = Triple(rawPainting, sketch.focusLayerId, sketch.blur)
+                val painting by produceState<Bitmap?>(rawPainting, dofKey, sketch.layers, sketch.strokes) {
+                    val img = rawPainting
+                    value = if (img == null || sketch.focusLayerId == null) img else {
+                        val s = sketch
+                        withContext(Dispatchers.Default) { DepthOfField.apply(img, s) }
+                    }
+                }
                 Image(
                     bitmap = (painting ?: hintPreview).asImageBitmap(),
                     contentDescription = if (painting != null) "AI painting" else "Your painting as the AI reads it",
@@ -367,6 +382,8 @@ fun SketchScreen(
                     SketchCanvas(
                         sketch = sketch,
                         erasing = erasing,
+                        moving = moving,
+                        onTransform = { dx, dy, f -> sketch = sketch.transformActive(dx, dy, f) },
                         brush = brush,
                         color = currentColor,
                         onStroke = { pts, erase ->
@@ -383,7 +400,8 @@ fun SketchScreen(
                 Text(
                     when {
                         listening -> "Listening… ${heard.ifBlank { "say what this colour is" }}"
-                        currentName != null -> "Painting: $currentName"
+                        moving -> "Move: drag to move \"${sketch.activeLayer.name}\", pinch to resize it"
+                        currentName != null -> "Painting: $currentName on \"${sketch.activeLayer.name}\""
                         sketch.isEmpty -> "Pick a colour, block in a shape with a big brush, then tap the mic and say what it is."
                         else -> "This colour has no name yet — tap the mic and say what it is (e.g. \"water\")."
                     },
@@ -414,11 +432,14 @@ fun SketchScreen(
                     ) { Text("Name") }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
-                    if (!erasing) Button(onClick = {}) { Text("✏️ Pen") }
-                    else OutlinedButton(onClick = { erasing = false }) { Text("✏️ Pen") }
+                    if (!erasing && !moving) Button(onClick = {}) { Text("✏️ Pen") }
+                    else OutlinedButton(onClick = { erasing = false; moving = false }) { Text("✏️ Pen") }
                     Spacer(Modifier.width(4.dp))
                     if (erasing) Button(onClick = {}) { Text("Eraser") }
-                    else OutlinedButton(onClick = { erasing = true }) { Text("Eraser") }
+                    else OutlinedButton(onClick = { erasing = true; moving = false }) { Text("Eraser") }
+                    Spacer(Modifier.width(4.dp))
+                    if (moving) Button(onClick = {}) { Text("✥ Move") }
+                    else OutlinedButton(onClick = { moving = true; erasing = false }) { Text("✥ Move") }
                     Spacer(Modifier.width(8.dp))
                     // Brush size: log scale from pen line to big block brush.
                     Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
@@ -431,7 +452,7 @@ fun SketchScreen(
                     }
                     Slider(
                         value = brushFraction(brush),
-                        onValueChange = { brush = brushFromFraction(it); erasing = false },
+                        onValueChange = { brush = brushFromFraction(it); erasing = false; moving = false },
                         modifier = Modifier.width(160.dp),
                     )
                     Spacer(Modifier.width(8.dp))
@@ -464,6 +485,7 @@ fun SketchScreen(
                                             awaitFirstDown().consume()
                                             currentColor = c
                                             erasing = false
+                                            moving = false
                                         }
                                     },
                             )
@@ -540,6 +562,12 @@ fun SketchScreen(
                     }
                 }
             }
+            // ---------------- FAR RIGHT: layers ----------------
+            LayersPanel(
+                sketch = sketch,
+                onChange = { sketch = it },
+                modifier = Modifier.width(240.dp).padding(8.dp),
+            )
         }
     }
 }
@@ -553,6 +581,8 @@ fun SketchScreen(
 private fun SketchCanvas(
     sketch: Sketch,
     erasing: Boolean,
+    moving: Boolean,
+    onTransform: (dx: Float, dy: Float, scale: Float) -> Unit,
     brush: Float,
     color: Int,
     onStroke: (points: List<SketchPoint>, erase: Boolean) -> Unit,
@@ -562,6 +592,8 @@ private fun SketchCanvas(
     var currentErasing by remember { mutableStateOf(false) }
     val latestOnStroke by rememberUpdatedState(onStroke)
     val latestErasing by rememberUpdatedState(erasing)
+    val latestMoving by rememberUpdatedState(moving)
+    val latestOnTransform by rememberUpdatedState(onTransform)
     val textPaint = remember {
         android.graphics.Paint().apply {
             isAntiAlias = true
@@ -580,6 +612,30 @@ private fun SketchCanvas(
                     val down = awaitFirstDown()
                     val w = size.width.toFloat().coerceAtLeast(1f)
                     val h = size.height.toFloat().coerceAtLeast(1f)
+                    if (latestMoving) {
+                        // Move tool: one finger/pen drags the layer, two fingers pinch to resize.
+                        down.consume()
+                        var prev = down.position
+                        var prevDist = 0f
+                        var pinching = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) break
+                            if (pressed.size >= 2) {
+                                val d = (pressed[0].position - pressed[1].position).getDistance()
+                                if (pinching && prevDist > 1f) latestOnTransform(0f, 0f, d / prevDist)
+                                pinching = true
+                                prevDist = d
+                            } else if (!pinching) {
+                                val p = pressed[0].position
+                                latestOnTransform((p.x - prev.x) / w, (p.y - prev.y) / h, 1f)
+                                prev = p
+                            }
+                            event.changes.forEach { it.consume() }
+                        }
+                        return@awaitEachGesture
+                    }
                     fun norm(o: Offset) = SketchPoint((o.x / w).coerceIn(0f, 1f), (o.y / h).coerceIn(0f, 1f))
                     val pts = mutableListOf(norm(down.position))
                     // Erase if the eraser tool is on, the pen's eraser end
@@ -620,7 +676,7 @@ private fun SketchCanvas(
             for (i in 1 until points.size) lineTo(points[i].x * w, points[i].y * h)
         }
 
-        for (stroke in sketch.strokes) {
+        for (stroke in sketch.visibleStrokes()) {
             val color = Color(stroke.color)
             if (stroke.points.size == 1) {
                 drawCircle(
@@ -684,3 +740,103 @@ private const val BRUSH_STEP = 1.3f
 
 /** Eraser reach, as a fraction of the canvas side. */
 private const val ERASER_RADIUS = 0.02f
+
+
+/**
+ * Layers, like Photoshop / Procreate (2026-12-11). Top of the list is the
+ * foreground, bottom the background; you paint on the highlighted layer.
+ * Depth follows the order: it decides what covers what, adds "in the
+ * foreground / background" to the prompt, and drives the depth of field
+ * around the focus layer (◎).
+ */
+@Composable
+private fun LayersPanel(sketch: Sketch, onChange: (Sketch) -> Unit, modifier: Modifier = Modifier) {
+    val active = sketch.activeLayer
+    var nameDraft by remember(active.id) { mutableStateOf(active.name) }
+    Column(modifier = modifier.verticalScroll(rememberScrollState())) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Layers", style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.weight(1f))
+            OutlinedButton(onClick = { onChange(sketch.addLayer()) }) { Text("+ New") }
+        }
+        Text("▲ Foreground", color = Color.Gray, style = androidx.compose.material3.MaterialTheme.typography.labelSmall)
+        for (layer in sketch.layers.reversed()) {
+            val selected = layer.id == active.id
+            val thumb = remember(layer, sketch.strokes) { SketchConditioning.renderLayerThumb(sketch, layer.id, 64) }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp)
+                    .background(if (selected) Color(0x337E57C2) else Color.Transparent)
+                    .border(1.dp, if (selected) Color(0xFF7E57C2) else Color(0x22000000))
+                    .pointerInput(layer.id) {
+                        awaitEachGesture { awaitFirstDown(); onChange(sketch.selectLayer(layer.id)) }
+                    }
+                    .padding(4.dp),
+            ) {
+                TextButton(
+                    onClick = { onChange(sketch.updateLayer(layer.id) { it.copy(visible = !it.visible) }) },
+                    modifier = Modifier.width(40.dp),
+                ) { Text(if (layer.visible) "👁" else "–") }
+                Image(
+                    bitmap = thumb.asImageBitmap(),
+                    contentDescription = layer.name,
+                    modifier = Modifier.size(40.dp).border(1.dp, Color.Gray),
+                )
+                Text(
+                    layer.name,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f).padding(start = 6.dp),
+                    color = if (layer.visible) Color.Unspecified else Color.Gray,
+                )
+                TextButton(
+                    onClick = { onChange(sketch.toggleFocus(layer.id)) },
+                    modifier = Modifier.width(40.dp),
+                ) { Text(if (sketch.focusLayerId == layer.id) "◉" else "◎", color = if (sketch.focusLayerId == layer.id) Color(0xFF7E57C2) else Color.Gray) }
+            }
+        }
+        Text("▼ Background", color = Color.Gray, style = androidx.compose.material3.MaterialTheme.typography.labelSmall)
+
+        // The selected layer
+        Text("Selected layer", style = androidx.compose.material3.MaterialTheme.typography.labelLarge,
+            modifier = Modifier.padding(top = 10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = nameDraft,
+                onValueChange = { nameDraft = it },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = { onChange(sketch.renameLayer(active.id, nameDraft)) },
+                enabled = nameDraft.isNotBlank() && nameDraft != active.name) { Text("Name") }
+        }
+        Text("Opacity ${(active.opacity * 100).toInt()}%", style = androidx.compose.material3.MaterialTheme.typography.labelSmall)
+        Slider(value = active.opacity, onValueChange = { v -> onChange(sketch.updateLayer(active.id) { it.copy(opacity = v) }) })
+        Row {
+            OutlinedButton(onClick = { onChange(sketch.moveLayer(active.id, +1)) },
+                enabled = sketch.depthRank(active.id) < sketch.layers.size - 1) { Text("▲ Forward") }
+            Spacer(Modifier.width(4.dp))
+            OutlinedButton(onClick = { onChange(sketch.moveLayer(active.id, -1)) },
+                enabled = sketch.depthRank(active.id) > 0) { Text("▼ Back") }
+        }
+        Row {
+            TextButton(onClick = { onChange(sketch.duplicateLayer(active.id)) }) { Text("Duplicate") }
+            TextButton(onClick = { onChange(sketch.mergeDown(active.id)) }, enabled = sketch.depthRank(active.id) > 0) { Text("Merge down") }
+        }
+        Row {
+            TextButton(onClick = { onChange(sketch.updateLayer(active.id) { it.copy(dx = 0f, dy = 0f, scale = 1f) }) }) { Text("Reset move") }
+            TextButton(onClick = { onChange(sketch.deleteLayer(active.id)) }) { Text("Delete", color = Color(0xFFC62828)) }
+        }
+
+        // Depth of field
+        Text("Depth of field", style = androidx.compose.material3.MaterialTheme.typography.labelLarge,
+            modifier = Modifier.padding(top = 10.dp))
+        Text(
+            if (sketch.focusLayerId == null) "Tap ◎ on a layer to focus on it; the others blur by how far they are from it."
+            else "Focus: \"${sketch.layers.firstOrNull { it.id == sketch.focusLayerId }?.name}\" · blur ${(sketch.blur * 100).toInt()}%",
+            style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
+        )
+        Slider(value = sketch.blur, onValueChange = { onChange(sketch.withBlur(it)) }, enabled = sketch.focusLayerId != null)
+    }
+}

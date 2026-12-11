@@ -50,17 +50,70 @@ object SketchConditioning {
     private const val SQUINT_PX = 64
 
     /** The colour painting itself, [size] x [size]. */
-    fun renderPainting(sketch: Sketch, size: Int = SIZE): Bitmap {
+    fun renderPainting(sketch: Sketch, size: Int = SIZE): Bitmap =
+        renderStrokes(sketch.visibleStrokes(), size, PAPER)
+
+    /** One layer on its own, on paper — the layer panel thumbnail. */
+    fun renderLayerThumb(sketch: Sketch, layerId: Long, size: Int = 64): Bitmap {
+        val layer = sketch.layers.firstOrNull { it.id == layerId } ?: return Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val strokes = sketch.strokes.filter { it.layerId == layerId }
+            .map { it.copy(points = it.points.map(layer::toWorld), width = it.width * layer.scale) }
+        return renderStrokes(strokes, size, PAPER)
+    }
+
+    /**
+     * Which layer each pixel shows, back-to-front like the painting:
+     * value = depth rank + 1 (0 = bare paper, i.e. "behind everything").
+     * Used for depth of field.
+     */
+    fun renderLayerMap(sketch: Sketch, size: Int = SIZE): IntArray {
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
-        canvas.drawColor(PAPER)
+        canvas.drawColor(Color.BLACK)
+        val paint = Paint().apply {
+            style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+            isAntiAlias = false
+        }
+        for (stroke in sketch.visibleStrokes()) {
+            // Mostly see-through paint doesn't hide what's behind it.
+            if (((stroke.color ushr 24) and 0xFF) < 128) continue
+            paint.color = (0xFF shl 24) or (sketch.depthRank(stroke.layerId) + 1)
+            drawStroke(canvas, paint, stroke, size)
+        }
+        val px = IntArray(size * size)
+        bitmap.getPixels(px, 0, size, 0, 0, size, size)
+        bitmap.recycle()
+        for (i in px.indices) px[i] = px[i] and 0xFFFFFF
+        return px
+    }
+
+    private fun drawStroke(canvas: Canvas, paint: Paint, stroke: Stroke, size: Int) {
+        val px = (stroke.width * size).coerceAtLeast(1f)
+        paint.strokeWidth = px
+        val pts = stroke.points
+        if (pts.size == 1) {
+            paint.style = Paint.Style.FILL
+            canvas.drawCircle(pts[0].x * size, pts[0].y * size, px / 2f, paint)
+            paint.style = Paint.Style.STROKE
+            return
+        }
+        val path = Path()
+        path.moveTo(pts[0].x * size, pts[0].y * size)
+        for (i in 1 until pts.size) path.lineTo(pts[i].x * size, pts[i].y * size)
+        canvas.drawPath(path, paint)
+    }
+
+    private fun renderStrokes(strokes: List<Stroke>, size: Int, background: Int): Bitmap {
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(background)
         val paint = Paint().apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
             isAntiAlias = true
         }
-        for (stroke in sketch.strokes) {
+        for (stroke in strokes) {
             paint.color = stroke.color
             val px = (stroke.width * size).coerceAtLeast(1f)
             paint.strokeWidth = px
@@ -125,7 +178,7 @@ object SketchConditioning {
             strokeWidth = 2f
             isAntiAlias = true
         }
-        for (stroke in sketch.strokes) {
+        for (stroke in sketch.visibleStrokes()) {
             if (stroke.width > PEN_MAX_WIDTH || stroke.points.size < 2) continue
             val path = Path()
             val pts = stroke.points
@@ -146,13 +199,26 @@ object SketchConditioning {
         val ordered = sketch.labels.sortedByDescending { label ->
             sketch.bounds(label.strokeIds)?.let { (it[2] - it[0]) * (it[3] - it[1]) } ?: 0f
         }
+        val layered = sketch.layers.size > 1
         for (label in ordered) {
             val b = sketch.bounds(label.strokeIds) ?: continue
-            val phrase = "${label.text} ${positionPhrase(b)}"
+            val depth = if (layered) sketch.dominantLayer(label.strokeIds)?.let { depthPhrase(sketch, it.id) } else null
+            val phrase = "${label.text} ${positionPhrase(b)}" + (depth?.let { " $it" } ?: "")
             val cost = ControlNetConditioning.estimateClipTokens(phrase) + 1
             if (used + cost > PROMPT_TOKEN_BUDGET) continue
             parts.add(phrase)
             used += cost
+        }
+        // Named layers ("cave", "valley") say what's near and what's far.
+        if (layered) {
+            for (layer in sketch.layers.reversed()) {
+                if (!layer.visible || !layer.hasRealName || sketch.strokes.none { it.layerId == layer.id }) continue
+                val phrase = "${layer.name} ${depthPhrase(sketch, layer.id)}"
+                val cost = ControlNetConditioning.estimateClipTokens(phrase) + 1
+                if (used + cost > PROMPT_TOKEN_BUDGET) continue
+                parts.add(phrase)
+                used += cost
+            }
         }
         // Style FIRST: CLIP attends most to the start of the prompt, and
         // with the style last the first Pad test ignored it.
@@ -166,6 +232,17 @@ object SketchConditioning {
         controlStrength = sketch.follow.strength,
         controlEnd = sketch.follow.end,
     )
+
+    /** Front layer = "in the foreground", back = "in the background", the rest "in the middle distance". */
+    internal fun depthPhrase(sketch: Sketch, layerId: Long): String {
+        val r = sketch.depthRank(layerId)
+        val n = sketch.layers.size
+        return when {
+            r == n - 1 -> "in the foreground"
+            r == 0 -> "in the background"
+            else -> "in the middle distance"
+        }
+    }
 
     /** Where a bounding box sits, in thirds: "at the top left", "in the center"… */
     internal fun positionPhrase(b: FloatArray): String {
