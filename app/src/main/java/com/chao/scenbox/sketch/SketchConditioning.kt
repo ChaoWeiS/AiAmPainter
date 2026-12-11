@@ -46,8 +46,17 @@ object SketchConditioning {
     /** Strokes thinner than this (canvas fraction) are pen detail lines. */
     private const val PEN_MAX_WIDTH = 0.012f
 
-    /** How small the AI "squints" at the painting (px) before reading shapes. */
-    private const val SQUINT_PX = 64
+    /**
+     * How small the AI "squints" at the painting (px) before reading shapes.
+     * Was 64: fine for big colour blocks, but outline-style drawings broke
+     * into dotted speckle that ControlNet read as dense grey texture (Pad,
+     * 2026-12-11). 192 keeps lines continuous and still drops brush wobble.
+     */
+    private const val SQUINT_PX = 192
+
+    /** Edge thresholds on the squinted painting; low ones picked up speckle (was 12 / 32). */
+    private const val EDGE_LOW = 30f
+    private const val EDGE_HIGH = 80f
 
     /** The colour painting itself, [size] x [size]. */
     fun renderPainting(sketch: Sketch, size: Int = SIZE): Bitmap =
@@ -161,7 +170,7 @@ object SketchConditioning {
                 (0xFF shl 24) or (v shl 16) or (v shl 8) or v
             }
             val chBmp = Bitmap.createBitmap(channel, SIZE, SIZE, Bitmap.Config.ARGB_8888)
-            val e = CannyEdgeDetector.detectEdges(chBmp, SIZE, 12f, 32f)
+            val e = CannyEdgeDetector.detectEdges(chBmp, SIZE, EDGE_LOW, EDGE_HIGH)
             val ep = IntArray(n)
             e.getPixels(ep, 0, SIZE, 0, 0, SIZE, SIZE)
             for (i in 0 until n) if ((ep[i] and 0xFF) > 127) edges[i] = true
