@@ -343,7 +343,7 @@ fun LayoutScreen(
             end = {
                 ToolIcon(Icons.Outlined.Save, "Save", { showSave = true })
                 ToolIcon(Icons.Outlined.FolderOpen, "Open", { showOpen = true })
-                ToolIcon(ImageIcon, "Export the AI picture to the gallery", {
+                ToolIcon(Icons.Outlined.ImageIcon, "Export the AI picture to the gallery", {
                     val img = pipelineState.preview?.takeIf { fullVersion == version } ?: liveImage
                     toast = when {
                         img == null -> "Nothing painted yet"
@@ -383,6 +383,7 @@ fun LayoutScreen(
             // ===================== MAIN: 3D view + AI =====================
             BoxWithConstraints(Modifier.weight(1f).fillMaxSize().background(WorkspaceColor)) {
                 val side = minOf(maxWidth, maxHeight) - 24.dp
+                val areaWidth = maxWidth
                 val density = androidx.compose.ui.platform.LocalDensity.current
                 Box(Modifier.fillMaxSize()) {
                 val layoutNow by rememberUpdatedState(layout)
@@ -518,7 +519,7 @@ fun LayoutScreen(
                         liveImage != null -> liveImage!!
                         else -> controlPreview
                     }
-                    val defaultOffset = with(density) { IntOffset((maxWidth - aiSide - 16.dp).roundToPx().coerceAtLeast(0), 16.dp.roundToPx()) }
+                    val defaultOffset = with(density) { IntOffset((areaWidth - aiSide - 16.dp).roundToPx().coerceAtLeast(0), 16.dp.roundToPx()) }
                     FloatingWindow(
                         title = if (showAiView) "What the AI sees" else "AI picture",
                         image = shown.asImageBitmap(),

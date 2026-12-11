@@ -360,7 +360,7 @@ fun SketchScreen(
             end = {
                 ToolIcon(Icons.Outlined.Save, "Save", { showSave = true })
                 ToolIcon(Icons.Outlined.FolderOpen, "Open", { showOpen = true })
-                ToolIcon(ImageIcon, "Export the AI picture to the gallery", {
+                ToolIcon(Icons.Outlined.ImageIcon, "Export the AI picture to the gallery", {
                     val img = pipelineState.preview
                     if (img == null) toast = "Nothing painted yet"
                     else {
