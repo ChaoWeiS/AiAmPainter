@@ -44,7 +44,7 @@ object SketchConditioning {
     const val PAPER: Int = 0xFFF2F0EA.toInt()
 
     /** Strokes thinner than this (canvas fraction) are pen detail lines. */
-    private const val PEN_MAX_WIDTH = 0.012f
+    private const val PEN_MAX_WIDTH = 0.015f
 
     /**
      * How small the AI "squints" at the painting (px) before reading shapes.
@@ -159,7 +159,15 @@ object SketchConditioning {
      *  - plus thin pen strokes drawn as-is (deliberate detail lines).
      */
     fun renderHint(sketch: Sketch): Bitmap {
-        val squint = renderSquint(sketch)
+        // Edges come from the colour MASSES only; thin pen lines are added
+        // once, below, as single clean lines. (Through the edge finder a
+        // thin line became two or three parallel edges — the "rope" look.)
+        val masses = renderStrokes(
+            sketch.visibleStrokes().filter { it.width > PEN_MAX_WIDTH || it.points.size < 2 }, SIZE, PAPER,
+        )
+        val squint = Bitmap.createScaledBitmap(
+            Bitmap.createScaledBitmap(masses, SQUINT_PX, SQUINT_PX, true), SIZE, SIZE, true,
+        )
         val n = SIZE * SIZE
         val px = IntArray(n)
         squint.getPixels(px, 0, SIZE, 0, 0, SIZE, SIZE)

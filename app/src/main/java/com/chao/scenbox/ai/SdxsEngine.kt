@@ -86,9 +86,10 @@ class SdxsEngine(private val context: Context) {
             painterSession = QnnRuntime.createSession(context, e, pa)
             Log.i(TAG, "SDXS sessions in ${SystemClock.elapsedRealtime() - t0} ms; painter inputs=" +
                 painterSession!!.inputNames.joinToString())
-            val vocab = listOf(File(dir, "vocab.json"), File(ModelManager.modelsDir(context), "vocab.json"))
+            val bundled = BundledTokenizer.files(context)
+            val vocab = listOf(File(dir, "vocab.json"), File(ModelManager.modelsDir(context), "vocab.json"), bundled.first)
                 .firstOrNull { it.exists() }
-            val merges = listOf(File(dir, "merges.txt"), File(ModelManager.modelsDir(context), "merges.txt"))
+            val merges = listOf(File(dir, "merges.txt"), File(ModelManager.modelsDir(context), "merges.txt"), bundled.second)
                 .firstOrNull { it.exists() }
             tokenizer = ClipTokenizer(vocab, merges)
             isReady = true

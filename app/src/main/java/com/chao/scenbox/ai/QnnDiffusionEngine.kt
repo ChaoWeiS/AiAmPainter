@@ -199,15 +199,20 @@ class QnnDiffusionEngine(
                 //    the SD bundle (falls back to a built-in mapping if
                 //    they are absent — generation still runs, prompts
                 //    just tokenize less precisely).
+                // Falls back to the copy built into the APK, never to hashed ids.
+                val bundled = BundledTokenizer.files(context)
                 val vocab = listOf(
                     File(sdDir, "vocab.json"),
                     File(ModelManager.modelsDir(context), "vocab.json"),
+                    bundled.first,
                 ).firstOrNull { it.exists() }
                 val merges = listOf(
                     File(sdDir, "merges.txt"),
                     File(ModelManager.modelsDir(context), "merges.txt"),
+                    bundled.second,
                 ).firstOrNull { it.exists() }
                 tokenizer = ClipTokenizer(vocab, merges)
+                Log.i(TAG, "Tokenizer: ${vocab?.path} / ${merges?.path}")
                 scheduler = DiffusionScheduler(schedulerKind)
 
                 // 3. Create sessions (context caching: held open across
